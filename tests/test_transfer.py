@@ -428,7 +428,7 @@ async def test_spotify_waits_out_long_ban_and_slows_down(spotify_api, monkeypatc
     monkeypatch.setattr(spotify_module, "_sleep", fake_sleep)
     spotify_api.state.update(limited=1, retry_after="85000")  # как у пользователя: почти сутки
     sp = Spotify(spotify_api.http, "c" * 32, Tokens("A1", "R1", time.time() + 999))
-    sp.on_pause = pauses.append
+    sp.on_pause = lambda until, quota: pauses.append(until)
     await sp.save_tracks(["spotify:track:1"])
     assert slept == [85001], "пережидаем сами, а не падаем"
     assert len(pauses) == 2 and pauses[0] > time.time() + 84000 and pauses[1] is None, "перенос знает, до когда пауза"
@@ -468,3 +468,44 @@ async def test_liked_library_shows_progress_and_stops_at_once(spotify_api, tmp_p
     tracks = await sp.liked_tracks(lambda loaded, total: seen.append((loaded, total)))
     assert len(tracks) == 150 and seen == [(50, 120), (100, 120), (150, 120)]
     assert len(await sp.liked_tracks(lambda loaded, total: False)) == 50, "остановили — дальше не грузим"
+
+
+async def test_shutdown_keeps_transfer_running_and_resume_waits_for_pause(tmp_path, monkeypatch):
+    store = Storage(tmp_path / "bot.db")
+    transfers = Transfers(store)
+    hold = asyncio.Event()
+
+    class BannedSpotify(FakeSpotify):
+        async def search_tracks(self, query):
+            self.on_pause(time.time() + 3600, True)  # дневная квота кончилась
+            await hold.wait()
+
+    transfers.start(1, ym_with_library(), BannedSpotify(), [SourcePick("likes")])
+    await asyncio.sleep(0.05)
+    assert transfers.jobs[1].state["quota"] is True
+    transfers.jobs[1].task.cancel()  # штатная остановка бота (ночная копия)
+    with pytest.raises(asyncio.CancelledError):
+        await transfers.jobs[1].task
+    assert store.last_transfer_job(1)[2] == "running", "после запуска бот должен его увидеть и продолжить"
+
+    restarted = Transfers(store)
+    picks, paused_until = restarted.interrupted[1]
+    assert paused_until > time.time() + 3000
+    slept = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+        await real_sleep(0)
+
+    monkeypatch.setattr("bot.transfer.asyncio.sleep", fake_sleep)
+    sp = FakeSpotify()
+
+    async def connect(user_id):
+        return ym_with_library(), sp
+
+    await restarted.resume_interrupted(connect)
+    job = await wait_job(restarted, 1)
+    assert slept and slept[0] > 3000, "до конца паузы Spotify не стучимся"
+    assert job.state["status"] == "done" and sp.searches, "а потом продолжаем"
+    store.close()

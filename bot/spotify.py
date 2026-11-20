@@ -130,7 +130,8 @@ class Spotify:
         self.client_id = client_id
         self.tokens = tokens
         self.on_tokens = on_tokens
-        self.on_pause = None  # on_pause(до_какого_времени | None): Spotify попросил долгую паузу / пауза кончилась
+        # on_pause(до_какого_времени | None, квота_ли): Spotify попросил долгую паузу / пауза кончилась.
+        self.on_pause = None
         self.interval = MIN_INTERVAL
         self._lock = asyncio.Lock()
         self._last = 0.0
@@ -159,16 +160,19 @@ class Spotify:
                                                  timeout=net.timeout(30)) as resp:
                         if resp.status == 429:
                             retry = int(resp.headers.get("Retry-After", "5") or 5) + 1
+                            # Дневная квота приложений в режиме разработки (общая на аккаунт разработчика)
+                            # кончилась — это не частота запросов, а объём: пауза до суток.
+                            quota = "QUOTA_EXCEEDED" in (await resp.text())
                             if retry > MAX_RETRY_AFTER:
                                 raise SpotifyError(f"Spotify просит подождать {retry // 3600} ч — слишком много "
                                                    "запросов. Попробуйте позже", 429)
                             self.interval = min(self.interval * 1.5 + 0.5, MAX_INTERVAL)
                             log.info("Spotify 429: жду %s с, дальше раз в %.1f с", retry, self.interval)
                             if retry > LONG_PAUSE and self.on_pause:
-                                self.on_pause(time.time() + retry)
+                                self.on_pause(time.time() + retry, quota)
                             await _sleep(retry)
                             if retry > LONG_PAUSE and self.on_pause:
-                                self.on_pause(None)
+                                self.on_pause(None, False)
                             self._last = time.monotonic()
                             continue
                         attempt += 1

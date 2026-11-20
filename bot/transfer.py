@@ -257,32 +257,34 @@ class Transfers:
         self.jobs: dict[int, TransferJob] = {}
         # Прерванные перезапуском (ночная копия ненадолго останавливает бота, а перенос идёт часами) —
         # продолжаются сами (resume_interrupted): найденные пары запомнены, уже добавленное в Spotify не задвоится.
-        self.interrupted: dict[int, list[SourcePick]] = {}
+        self.interrupted: dict[int, tuple[list[SourcePick], float | None]] = {}
         for user_id, state in store.interrupt_transfer_jobs():
             picks = [SourcePick(s["src"], s.get("ref") or "") for s in state.get("sources") or []
                      if s.get("src") in ("likes", "pl")]
             if picks:
-                self.interrupted[user_id] = picks
+                # Пауза Spotify ещё идёт — продолжим после неё: запросы во время запрета могут его продлить.
+                self.interrupted[user_id] = (picks, state.get("paused_until"))
         if self.interrupted:
             log.info("Перенос: прервано перезапуском бота — %s, продолжу", len(self.interrupted))
 
     async def resume_interrupted(self, connect: Callable[[int], Awaitable[tuple[Any, Any] | None]]) -> None:
         """Продолжить переносы, прерванные перезапуском. connect(user_id) → (Яндекс, Spotify) или None."""
         pending, self.interrupted = self.interrupted, {}
-        for user_id, picks in pending.items():
+        for user_id, (picks, paused_until) in pending.items():
             try:
                 clients = await connect(user_id)
             except Exception as e:  # noqa: BLE001 — не вышло у одного — продолжаем остальных
                 log.info("Перенос %s не продолжен: %s", user_id, e)
                 continue
             if clients and not self.running(user_id):
-                self.start(user_id, clients[0], clients[1], picks)
+                self.start(user_id, clients[0], clients[1], picks, paused_until)
 
     def running(self, user_id: int) -> TransferJob | None:
         job = self.jobs.get(user_id)
         return job if job and job.task and not job.task.done() else None
 
-    def start(self, user_id: int, ym: YandexMusic, sp: Spotify, picks: list[SourcePick]) -> TransferJob:
+    def start(self, user_id: int, ym: YandexMusic, sp: Spotify, picks: list[SourcePick],
+              paused_until: float | None = None) -> TransferJob:
         if self.running(user_id):
             raise RuntimeError("Перенос уже идёт")
         state = {"direction": YM2SP, "status": "running", "started_at": int(time.time()), "finished_at": None,
@@ -291,6 +293,8 @@ class Transfers:
                               "total": None, "done": 0, "found": 0, "already": 0, "missed": [], "url": None,
                               "phase": "wait"}
                              for p in picks]}
+        if paused_until and paused_until > time.time():
+            state["paused_until"], state["quota"] = int(paused_until), True
         job = TransferJob(self.store.add_transfer_job(user_id, YM2SP, state), user_id, state)
         self.jobs[user_id] = job
         job.task = asyncio.create_task(self._run(job, ym, sp, picks))
@@ -314,12 +318,18 @@ class Transfers:
     async def _run(self, job: TransferJob, ym: YandexMusic, sp: Spotify, picks: list[SourcePick]) -> None:
         status = "done"
 
-        def on_pause(until: float | None) -> None:
+        def on_pause(until: float | None, quota: bool = False) -> None:
             job.state["paused_until"] = int(until) if until else None
+            job.state["quota"] = quota
             self._save(job)
 
         sp.on_pause = on_pause
         try:
+            wait = (job.state.get("paused_until") or 0) - time.time()
+            if wait > 0:  # продолжаем после перезапуска, а пауза Spotify ещё не кончилась
+                self._save(job)
+                await asyncio.sleep(wait)
+                on_pause(None)
             for i, pick in enumerate(picks):
                 if job.cancelled:
                     break
@@ -328,8 +338,8 @@ class Transfers:
             if job.cancelled:
                 status = "cancelled"
         except asyncio.CancelledError:
-            if not job.cancelled:  # бот останавливается
-                status = "interrupted"
+            if not job.cancelled:  # бот останавливается — после запуска перенос продолжится сам
+                status = "running"
                 raise
             status = "cancelled"  # остановили во время паузы Spotify
             job.state["paused_until"] = None

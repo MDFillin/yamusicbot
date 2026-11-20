@@ -1625,7 +1625,9 @@
         h('div', { class: 'transfer-pct' }, `${pct}%`),
         h('div', { class: 'sub' }, cur ? `Сейчас: ${cur.title}` : 'Начинаю…'),
         paused ? h('div', { class: 'transfer-pause' }, icon('clock', 'sm'),
-          `Spotify попросил паузу — слишком много запросов. Продолжу сам ${paused}, ничего делать не нужно.`) : null,
+          job.quota
+            ? `Spotify разрешает приложению ограниченное число запросов в сутки, и на сегодня они кончились. Продолжу сам ${paused} — ничего делать не нужно, приложение можно закрыть.`
+            : `Spotify попросил паузу — слишком много запросов. Продолжу сам ${paused}, ничего делать не нужно.`) : null,
         h('div', { class: 'progress' }, h('div', { style: `width: ${pct}%` })),
         h('div', { class: 'transfer-srcs' }, job.sources.map(sourceLine)),
         h('button', { class: 'btn secondary block danger', onclick: async () => {

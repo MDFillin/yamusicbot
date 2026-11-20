@@ -45,6 +45,15 @@ async def probe(token: str, device_id: str) -> tuple[str, str]:
     return "fail", "❌ Яндекс закрыл соединение, ничего не прислав"
 
 
+async def bot_running(port: int) -> bool:
+    """Работает ли бот рядом (его веб-сервер отвечает) — тогда его устройство занято точным подсчётом."""
+    try:
+        async with net.session() as http, http.get(f"http://127.0.0.1:{port}/", timeout=net.timeout(3)) as resp:
+            return resp.status < 500
+    except Exception:  # noqa: BLE001 — не отвечает: бот остановлен
+        return False
+
+
 async def main() -> None:
     try:
         config = load_config()
@@ -63,9 +72,15 @@ async def main() -> None:
 
     print(f"Ynison, аккаунт владельца {owner}" + (f", через прокси {net.mask(config.yandex_proxy)}"
                                                   if config.yandex_proxy else "") + "\n")
-    bot_kind, bot_text = await probe(token, bot_device)
-    print(f"Устройство бота:  {bot_text}")
+    # Устройством бота проверяем, только если бот сейчас не подключён: второе подключение с тем же deviceId
+    # Яндекс считает вытеснением («dislocated») и выкидывает бота, да ещё просит час не подключаться.
     new_kind, new_text = await probe(token, secrets.token_hex(8))
+    if await bot_running(config.web_port):
+        bot_kind = new_kind
+        bot_text = "не проверяю — бот запущен и сам держит это подключение (вторая проверка выбила бы его)"
+    else:
+        bot_kind, bot_text = await probe(token, bot_device)
+    print(f"Устройство бота:  {bot_text}")
     print(f"Новое устройство: {new_text}\n")
 
     if bot_kind == "ok":
