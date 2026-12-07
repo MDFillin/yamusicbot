@@ -42,6 +42,10 @@ class Config:
     yandex_proxy: str | None = None
     # Сколько запросов в секунду в среднем бот позволяет себе к Яндексу — всем вместе (bot/net.py, Guard).
     yandex_rps: float = 3.0
+    # YouTube Music: опциональный Google OAuth (TVs and Limited Input devices) и прокси для YT/yt-dlp.
+    ytm_client_id: str | None = None
+    ytm_client_secret: str | None = None
+    ytm_proxy: str | None = None
 
     @property
     def max_tg_download(self) -> int:
@@ -103,6 +107,12 @@ def load_config() -> Config:
     if telegram_proxy and not telegram_proxy.startswith(("http://", "socks4://", "socks5://")):
         raise ConfigError("TELEGRAM_PROXY должен начинаться с http://, socks5:// или socks4://")
 
+    ytm_proxy = os.getenv("YTM_PROXY", "").strip() or None
+    if ytm_proxy:
+        if not ytm_proxy.startswith(PROXY_SCHEMES):
+            raise ConfigError("YTM_PROXY должен начинаться с socks5://, http:// или socks4://")
+        ytm_proxy = ytm_proxy.replace("socks5h://", "socks5://", 1)
+
     return Config(
         bot_token=bot_token,
         data_dir=Path(os.getenv("DATA_DIR", "data")),
@@ -120,6 +130,9 @@ def load_config() -> Config:
         encryption_key=os.getenv("ENCRYPTION_KEY", "").strip() or None,
         yandex_proxy=yandex_proxy,
         yandex_rps=yandex_rps,
+        ytm_client_id=os.getenv("YTM_CLIENT_ID", "").strip() or None,
+        ytm_client_secret=os.getenv("YTM_CLIENT_SECRET", "").strip() or None,
+        ytm_proxy=ytm_proxy,
     )
 
 

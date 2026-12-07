@@ -15,10 +15,11 @@ from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, Message
 from yandex_music import Track
 
 from bot.config import Config
-from bot.keyboards import track_actions
+from bot.keyboards import track_actions, ytm_track_actions
 from bot.settings import get_quality
 from bot.storage import Storage
 from bot.ym import YandexMusic, tagged_filename, track_album, track_artists, track_title
+from bot.ytm import YouTubeMusic, YtmTrack
 
 if TYPE_CHECKING:
     from bot.admin import Admin
@@ -143,4 +144,52 @@ class TrackSender:
         if msg.audio:
             self._store.set_file_id(account, track_id, quality, msg.audio.file_id)
         log.info("Отправлен трек %s (%s kbps)", track_id, bitrate)
+        return msg
+
+    async def send_ytm(self, chat_id: int, track: YtmTrack, ytm: YouTubeMusic, user_id: int | None = None) -> Message:
+        """Отправляет трек из YouTube Music в Telegram; кэширует file_id отдельно от Яндекса (account=-1)."""
+        user_id = user_id or chat_id
+        cache_key = f"ytm:{track.id}"
+        markup = ytm_track_actions(track.id, liked=track.like_status == "LIKE")
+        caption = f"💿 {html.escape(track.album)}" if track.album else ""
+        quality = get_quality(self._store, self._config, user_id, "download")
+        if self._admin is not None:
+            self._admin.check_limit(user_id, "download")
+
+        msg = None
+        cached = self._store.get_file_id(-1, cache_key, quality)
+        if cached:
+            try:
+                msg = await retry_telegram(
+                    lambda: self._bot.send_audio(chat_id, cached, caption=caption, reply_markup=markup)
+                )
+            except TelegramBadRequest:
+                log.info("file_id для %s устарел, скачиваю заново", cache_key)
+        if msg is None:
+            async with self._slots:
+                data, bitrate = await ytm.download_tagged(track, quality)
+                if len(data) > self._config.max_tg_upload:
+                    raise TrackTooLargeError(
+                        f"Файл {len(data) // (1024 * 1024)} МБ — больше лимита Telegram для ботов "
+                        f"({self._config.max_tg_upload // (1024 * 1024)} МБ)"
+                    )
+                thumb = await ytm._fetch_cover(track.cover_url)
+                msg = await retry_telegram(
+                    lambda: self._bot.send_audio(
+                        chat_id,
+                        BufferedInputFile(data, filename=track.filename),
+                        caption=caption,
+                        title=track.title,
+                        performer=track.artists_text,
+                        duration=(track.duration_ms or 0) // 1000 or None,
+                        thumbnail=BufferedInputFile(thumb, filename="cover.jpg") if thumb else None,
+                        reply_markup=markup,
+                        request_timeout=600,
+                    )
+                )
+                if msg.audio:
+                    self._store.set_file_id(-1, cache_key, quality, msg.audio.file_id)
+                log.info("Отправлен YTM-трек %s (%s kbps)", track.id, bitrate)
+        if self._admin is not None:
+            self._admin.count(user_id, "download")
         return msg

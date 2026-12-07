@@ -104,3 +104,38 @@ class SharedCb(CallbackData, prefix="sh"):
     action: str
     sid: int = 0
     kind: int = 0
+
+
+class ModeCb(CallbackData, prefix="md"):
+    """Переключение режима: target — menu | ym | ytm."""
+
+    target: str
+
+
+class YtmAuthCb(CallbackData, prefix="ya"):
+    """Вход/выход YouTube Music: action — menu | oauth | browser | cancel | logout | logout_ok | logout_no."""
+
+    action: str
+
+
+class YtmTrackCb(CallbackData, prefix="yt"):
+    """Действия с треком YTM: action — dl | like | unlike | add."""
+
+    action: str
+    track: str
+
+
+class YtmViewCb(CallbackData, prefix="yv"):
+    """Списки YTM: src — likes | uploads | pl | alb | art; ref — короткий ключ или id."""
+
+    src: str
+    ref: str = ""
+    page: int = 0
+
+
+class YtmPlCb(CallbackData, prefix="yp"):
+    """Действия с плейлистом YTM: action — open | insert | delete | delete_ok | new; ref — короткий ключ."""
+
+    action: str
+    ref: str = ""
+    track: str = ""

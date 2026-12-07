@@ -665,3 +665,60 @@ details.log pre {
 .transfer-result .btn { margin-top: 6px; }
 .transfer-pause { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; background: var(--fill); font-size: 13px; line-height: 1.4; }
 .transfer-pause .i { flex: none; margin-top: 1px; color: var(--accent); }
+
+/* Переключатель режимов Яндекс Музыка / YouTube Music */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin: 0 0 12px;
+  border-radius: 14px;
+  background: var(--card, rgba(128, 128, 128, 0.14));
+}
+.mode-switch button {
+  border: 0;
+  border-radius: 10px;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted, #888);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.18s, color 0.18s;
+}
+.mode-switch button.active {
+  background: var(--accent, #fc0);
+  color: #111;
+}
+.mode-switch button.active.ytm {
+  background: #ff0033;
+  color: #fff;
+}
+.ytm-browser-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--card, rgba(128, 128, 128, 0.12));
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ytm-browser-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.ytm-headers-box {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  background: var(--bg, #111);
+  color: var(--fg, #fff);
+  padding: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  resize: vertical;
+}

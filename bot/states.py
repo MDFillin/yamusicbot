@@ -24,3 +24,11 @@ class MergeStates(StatesGroup):
 
 class SharedStates(StatesGroup):
     name = State()  # ждём название нового общего плейлиста
+
+
+class YtmLogin(StatesGroup):
+    browser_headers = State()  # ждём заголовки/cURL из браузера для входа в YouTube Music
+
+
+class YtmNewPlaylist(StatesGroup):
+    name = State()  # ждём название нового плейлиста в YouTube Music

@@ -1,0 +1,364 @@
+"""HTTP API мини-приложения для режима YouTube Music."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import web
+
+from bot.audio import MAX_COVER_BYTES, normalize_cover, prepare_for_upload
+from bot.settings import get_quality
+from bot.web.auth import MediaSigner
+from bot.ytm import (
+    YouTubeMusic,
+    YtmAlbum,
+    YtmArtist,
+    YtmPlaylist,
+    YtmTrack,
+    YtmUploadNotSupportedError,
+)
+from bot.ytm_accounts import YtmOAuthSession
+
+log = logging.getLogger(__name__)
+
+routes = web.RouteTableDef()
+
+YTM_SOURCES = {"likes", "uploads", "pl", "alb", "art"}
+
+
+# ---------- сериализация (совместима с форматом app.js и задел под перенос YM <-> YTM) ----------
+
+def ytm_track_json(t: YtmTrack, signer: MediaSigner, user_id: int, index: int | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": t.id,
+        "provider": "ytm",
+        "title": t.title,
+        "artists": t.artists_text,
+        "artist_id": t.artist_id,
+        "album_id": t.album_id,
+        "album": t.album,
+        "duration": (t.duration_ms or 0) // 1000,
+        "cover": t.cover_url,
+        "available": t.available,
+        "stream": f"/media/ytm/stream/{t.id}?{signer.sign('ytm_stream', user_id, t.id)}",
+        "download": f"/media/ytm/download/{t.id}?{signer.sign('ytm_download', user_id, t.id)}",
+        "filename": t.filename,
+        "is_upload": t.is_upload,
+    }
+    if t.set_video_id:
+        data["set_video_id"] = t.set_video_id
+    if index is not None:
+        data["index"] = index
+    return data
+
+
+def ytm_playlist_json(p: YtmPlaylist) -> dict[str, Any]:
+    return {
+        "ref": p.id,
+        "kind": p.id,
+        "provider": "ytm",
+        "title": p.title,
+        "count": p.count,
+        "cover": p.cover_url,
+        "owner": p.owner,
+        "is_uploads": p.is_uploads,
+    }
+
+
+def ytm_album_json(a: YtmAlbum) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "provider": "ytm",
+        "title": a.title,
+        "artists": a.artists,
+        "year": a.year,
+        "cover": a.cover_url,
+    }
+
+
+def ytm_artist_json(a: YtmArtist) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "provider": "ytm",
+        "name": a.name,
+        "cover": a.cover_url,
+    }
+
+
+def ytm_login_json(session: YtmOAuthSession | None, connected: bool) -> dict[str, Any]:
+    if session is None:
+        return {"status": "none", "connected": connected}
+    return {
+        "status": session.status,
+        "code": session.code,
+        "url": session.url,
+        "expires_in": session.expires_in,
+        "error": session.error,
+        "connected": connected,
+    }
+
+
+# ---------- авторизация YTM ----------
+
+@routes.post("/api/ytm/login/oauth")
+async def api_ytm_oauth_start(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    session = await ctx.ytm_accounts.start_oauth_login(user_id)
+    return web.json_response(ytm_login_json(session, ctx.ytm_accounts.is_connected(user_id)))
+
+
+@routes.get("/api/ytm/login/oauth")
+async def api_ytm_oauth_status(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    session = ctx.ytm_accounts.login_session(user_id)
+    return web.json_response(ytm_login_json(session, ctx.ytm_accounts.is_connected(user_id)))
+
+
+@routes.delete("/api/ytm/login/oauth")
+async def api_ytm_oauth_cancel(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    ctx = request.app[CTX]
+    ctx.ytm_accounts.cancel_login(request[USER].id)
+    return web.json_response({"ok": True})
+
+
+@routes.post("/api/ytm/login/browser")
+async def api_ytm_browser_login(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER, _json_body
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    body = await _json_body(request)
+    raw = str(body.get("headers") or "")
+    ytm = await ctx.ytm_accounts.login_browser(user_id, raw)
+    return web.json_response({
+        "ok": True,
+        "connected": True,
+        "auth_type": ytm.auth_type,
+        "account_name": ytm.account_name,
+        "can_upload": ytm.can_upload,
+    })
+
+
+@routes.post("/api/ytm/logout")
+async def api_ytm_logout(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    await ctx.ytm_accounts.logout(user_id)
+    ctx.invalidate(user_id)
+    return web.json_response({"ok": True})
+
+
+# ---------- делегаты для общих ручек /api/* в режиме ytm ----------
+
+async def handle_ytm_library(ytm: YouTubeMusic) -> web.Response:
+    playlists, liked_ids = await asyncio.gather(ytm.playlists(), ytm.liked_ids())
+    items = [ytm_playlist_json(p) for p in playlists]
+    if ytm.can_upload:
+        uploads = await ytm.uploaded_tracks(limit=500)
+        items.insert(0, ytm_playlist_json(
+            YtmPlaylist(id="UPLOADS", title="Загруженные треки", count=len(uploads), is_uploads=True)
+        ))
+    return web.json_response({"liked_ids": sorted(liked_ids), "playlists": items})
+
+
+async def handle_ytm_source(request: web.Request, ytm: YouTubeMusic) -> web.Response:
+    from bot.web.app import CTX, PAGE_LIMIT, USER
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    src = request.match_info["src"]
+    if src not in YTM_SOURCES:
+        raise web.HTTPNotFound(text="Неизвестный список")
+    ref = request.query.get("ref", "")
+    offset = max(int(request.query.get("offset", 0)), 0)
+    limit = min(max(int(request.query.get("limit", 50)), 1), PAGE_LIMIT)
+
+    title, subtitle, cover, own_kind = "", None, None, None
+    if src == "likes":
+        title = "Мне нравится"
+        tracks = await ytm.liked_tracks()
+    elif src == "uploads" or (src == "pl" and ref == "UPLOADS"):
+        title = "Загруженные треки"
+        tracks = await ytm.uploaded_tracks()
+    elif src == "pl":
+        pl, tracks = await ytm.playlist_tracks(ref)
+        title, cover, own_kind = pl.title, pl.cover_url, pl.id
+    elif src == "alb":
+        alb, tracks = await ytm.album_tracks(ref)
+        title, subtitle, cover = alb.title, alb.artists or None, alb.cover_url
+    else:  # art
+        art, tracks = await ytm.artist_tracks(ref)
+        title, cover = art.name, art.cover_url
+
+    page = tracks[offset : offset + limit]
+    return web.json_response({
+        "src": src,
+        "ref": ref,
+        "provider": "ytm",
+        "title": title,
+        "subtitle": subtitle,
+        "cover": cover,
+        "total": len(tracks),
+        "own_kind": own_kind,
+        "offset": offset,
+        "tracks": [ytm_track_json(t, ctx.signer, user_id, offset + i) for i, t in enumerate(page)],
+    })
+
+
+async def handle_ytm_search(request: web.Request, ytm: YouTubeMusic) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    query = request.query.get("q", "").strip()[:200]
+    type_ = request.query.get("type", "track")
+    if type_ not in {"track", "album", "artist", "playlist"}:
+        raise web.HTTPBadRequest(text="Неизвестный тип поиска")
+    if not query:
+        return web.json_response({"type": type_, "items": []})
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    result = await ytm.search(query, limit=25)
+    if type_ == "track":
+        items = [ytm_track_json(t, ctx.signer, user_id) for t in result.tracks]
+    elif type_ == "album":
+        items = [ytm_album_json(a) for a in result.albums]
+    elif type_ == "artist":
+        items = [ytm_artist_json(a) for a in result.artists]
+    else:
+        items = [ytm_playlist_json(p) for p in result.playlists]
+    return web.json_response({"type": type_, "items": items, "corrected": None})
+
+
+async def handle_ytm_upload(request: web.Request, ytm: YouTubeMusic) -> web.Response:
+    from bot.web.app import CTX, MAX_JSON_BYTES, USER, _part_chunks, _read_limited, parse_meta
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    if not ytm.can_upload:
+        raise YtmUploadNotSupportedError(
+            "Загрузка своих треков в YouTube Music работает только при входе через браузер (cookie)."
+        )
+    reader = await request.multipart()
+    fields: dict[str, str] = {}
+    file_name, data, cover = None, b"", None
+    while (part := await reader.next()) is not None:
+        if part.name == "file":
+            file_name = part.filename or "track.mp3"
+            data = await _read_limited(_part_chunks(part), request.client_max_size, "Файл")
+        elif part.name == "cover":
+            try:
+                cover = await _read_limited(_part_chunks(part), MAX_COVER_BYTES, "Обложка")
+            except web.HTTPRequestEntityTooLarge as e:
+                raise web.HTTPBadRequest(text="Обложка больше 10 МБ") from e
+        elif part.name:
+            if len(fields) >= 20:
+                raise web.HTTPBadRequest(text="Слишком много полей")
+            raw = await _read_limited(_part_chunks(part), MAX_JSON_BYTES, "Поле")
+            fields[part.name] = raw.decode("utf-8", errors="replace").strip()
+    if not file_name or not data:
+        raise web.HTTPBadRequest(text="Файл не передан")
+    edit = parse_meta(fields, await normalize_cover(cover) if cover else None)
+    name, prepared, notes = await prepare_for_upload(
+        file_name,
+        data,
+        edit=edit,
+        fallback_artist=fields.get("fallback_artist") or None,
+        fallback_title=fields.get("fallback_title") or None,
+    )
+    status = await ytm.upload_song(prepared, name)
+    ctx.admin.count(user_id, "upload")
+    if status == "duplicate":
+        notes.append("Трек уже был загружен ранее в раздел «Загрузки» YouTube Music")
+    return web.json_response({"name": name, "notes": notes, "provider": "ytm", "status": status})
+
+
+# ---------- медиа-прокси (стрим и скачивание YTM) ----------
+
+async def _ytm_media_account(request: web.Request, kind: str) -> tuple[int, YouTubeMusic, str]:
+    from bot.web.app import CTX
+
+    ctx = request.app[CTX]
+    track_id = request.match_info["track_id"]
+    user = request.query.get("u", "")
+    if not user.isdigit() or not ctx.signer.verify(
+        kind, int(user), track_id, request.query.get("exp"), request.query.get("sig"),
+    ):
+        raise web.HTTPForbidden(text="Ссылка недействительна или устарела")
+    if ctx.admin.check(int(user)) is not None:
+        raise web.HTTPForbidden(text="Доступ закрыт")
+    ytm = await ctx.ytm_accounts.get(int(user))
+    if ytm is None:
+        raise web.HTTPForbidden(text="Аккаунт YouTube Music отключён")
+    return int(user), ytm, track_id
+
+
+@routes.get(r"/media/ytm/stream/{track_id:[\w.\-]+}")
+async def media_ytm_stream(request: web.Request) -> web.StreamResponse:
+    from bot.web.app import CTX
+
+    ctx = request.app[CTX]
+    user_id, ytm, track_id = await _ytm_media_account(request, "ytm_stream")
+    quality = get_quality(ctx.store, ctx.config, user_id, "stream")
+    headers = {"Range": request.headers["Range"]} if "Range" in request.headers else {}
+
+    upstream = None
+    ctype = "audio/mp4"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as http:
+        for attempt in range(2):
+            url, ctype = await ytm.get_stream_url(track_id, quality, fresh=attempt > 0)
+            upstream = await http.get(url, headers=headers, proxy=ctx.config.ytm_proxy)
+            if upstream.status < 400 or attempt == 1:
+                break
+            upstream.release()
+        try:
+            if upstream.status >= 400:
+                raise web.HTTPBadGateway(text=f"YouTube Music ответил {upstream.status}")
+            resp = web.StreamResponse(status=upstream.status)
+            for name in ("Content-Length", "Content-Range"):
+                if name in upstream.headers:
+                    resp.headers[name] = upstream.headers[name]
+            resp.content_type = ctype
+            resp.headers["Accept-Ranges"] = "bytes"
+            resp.headers["Cache-Control"] = "private, max-age=1800"
+            await resp.prepare(request)
+            try:
+                async for chunk in upstream.content.iter_chunked(64 * 1024):
+                    await resp.write(chunk)
+                await resp.write_eof()
+            except (ConnectionResetError, aiohttp.ClientConnectionError):
+                pass
+            return resp
+        finally:
+            upstream.release()
+
+
+@routes.get(r"/media/ytm/download/{track_id:[\w.\-]+}")
+async def media_ytm_download(request: web.Request) -> web.Response:
+    from bot.web.app import CTX
+
+    ctx = request.app[CTX]
+    user_id, ytm, track_id = await _ytm_media_account(request, "ytm_download")
+    track = await ytm.get_track(track_id)
+    if track is None:
+        raise web.HTTPNotFound(text="Трек не найден")
+    ctx.admin.check_limit(user_id, "download")
+    async with ctx.download_slots:
+        data, _ = await ytm.download_tagged(track, get_quality(ctx.store, ctx.config, user_id, "download"))
+    ctx.admin.count(user_id, "download")
+    return web.Response(body=data, content_type="audio/mpeg", headers={
+        "Content-Disposition": f"attachment; filename=\"track.mp3\"; filename*=UTF-8''{quote(track.filename)}",
+        "Access-Control-Allow-Origin": "https://web.telegram.org",
+    })

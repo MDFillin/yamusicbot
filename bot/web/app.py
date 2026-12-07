@@ -64,6 +64,15 @@ from bot.ym import (
     track_artists,
     track_title,
 )
+from bot.ytm import (
+    YouTubeMusic,
+    YtmAuthError,
+    YtmError,
+    YtmNotReady,
+    YtmUnavailableError,
+    YtmUploadNotSupportedError,
+)
+from bot.ytm_accounts import YtmAccounts, YtmLoginError
 
 log = logging.getLogger(__name__)
 
@@ -72,8 +81,16 @@ SOURCE_TTL = 120  # сек: страницы одного списка («пок
 LINK_TTL = 600  # сек: прямые ссылки Яндекса на MP3 живут недолго
 PAGE_LIMIT = 100
 SOURCES = {"likes", "pl", "alb", "art"}
-# Эти адреса нужны и тем, кто ещё не подключил Яндекс Музыку.
-PUBLIC_API = {"/api/me", "/api/login", "/api/logout"}
+# Эти адреса нужны и тем, кто ещё не подключил музыкальный аккаунт.
+PUBLIC_API = {
+    "/api/me",
+    "/api/mode",
+    "/api/login",
+    "/api/logout",
+    "/api/ytm/login/oauth",
+    "/api/ytm/login/browser",
+    "/api/ytm/logout",
+}
 REVOKED = "Яндекс Музыка не приняла ваш вход — возможно, он устарел или отозван. Подключите аккаунт заново."
 COMPRESS_TYPES = {"application/json", "text/html", "text/css", "application/javascript", "image/svg+xml"}
 MAX_JSON_BYTES = 64 * 1024  # запросы с JSON крошечные; большие тела нужны только /api/upload
@@ -141,6 +158,7 @@ class WebContext:
     admin: Admin | None = None  # задаётся в create_app
     listening: Listening | None = None
     shared: SharedPlaylists | None = None
+    ytm_accounts: YtmAccounts | None = None
     http: aiohttp.ClientSession | None = None
     sources: TTLCache = field(default_factory=lambda: TTLCache(SOURCE_TTL, 300))
     links: TTLCache = field(default_factory=lambda: TTLCache(LINK_TTL, 2000))
@@ -195,6 +213,8 @@ CTX = web.AppKey("ctx", WebContext)
 USER = web.RequestKey("user", WebAppUser)
 INIT_DATA = web.RequestKey("init_data", WebAppInitData)
 YM = web.RequestKey("ym", YandexMusic)
+YTM = web.RequestKey("ytm", YouTubeMusic)
+MODE = web.RequestKey("mode", str)
 
 
 # ---------- сериализация ----------
@@ -303,8 +323,21 @@ async def errors_middleware(request: web.Request, handler):
         return _error(str(e), 503, "yandex_busy" if e.busy else "yandex_network" if e.network else "yandex_unavailable")
     except net.YandexBusy:  # скачивание, плеер, загрузка — не через библиотеку
         return _error(YANDEX_BUSY, 503, "yandex_busy")
-    except LoginError as e:
+    except (LoginError, YtmLoginError) as e:
         return _error(str(e), 422)
+    except YtmUploadNotSupportedError as e:
+        return _error(str(e), 422, "ytm_browser_required")
+    except YtmUnavailableError as e:
+        return _error(str(e), 404)
+    except YtmAuthError as e:
+        if (user := request.get(USER)) is not None and request.app[CTX].ytm_accounts is not None:
+            await request.app[CTX].ytm_accounts.reset(user.id)
+        return _error(str(e), 503, "ytm_auth")
+    except YtmNotReady as e:
+        return _error(str(e), 503, "ytm_network" if e.network else "ytm_unavailable")
+    except YtmError as e:
+        log.warning("Ошибка YouTube Music на %s: %r", request.path, e)
+        return _error(str(e)[:300], 502)
     except web.HTTPException as e:
         if e.status == 413:  # aiohttp отвечает по-английски
             limit = request.app[CTX].config.web_max_upload_mb
@@ -361,11 +394,19 @@ async def auth_middleware(request: web.Request, handler):
         admin.touch(user)
         if (reason := admin.check(user.id)) is not None:
             raise AuthError(403, admin.reason_text(reason), code=reason)
+        mode = ctx.store.get_mode(user.id)
+        request[MODE] = mode
         if request.path not in PUBLIC_API:
-            ym = await ctx.accounts.get(user.id)
-            if ym is None:
-                raise AuthError(401, "Сначала подключите Яндекс Музыку", code="login_required")
-            request[YM] = ym
+            if mode == "ytm":
+                ytm = await ctx.ytm_accounts.get(user.id) if ctx.ytm_accounts is not None else None
+                if ytm is None:
+                    raise AuthError(401, "Сначала подключите YouTube Music", code="login_required")
+                request[YTM] = ytm
+            else:
+                ym = await ctx.accounts.get(user.id)
+                if ym is None:
+                    raise AuthError(401, "Сначала подключите Яндекс Музыку", code="login_required")
+                request[YM] = ym
     return await handler(request)
 
 
@@ -422,19 +463,67 @@ def _title(body: dict[str, Any], key: str = "title") -> str:
 async def api_me(request: web.Request) -> web.Response:
     ctx = _ctx(request)
     user_id = _user_id(request)
+    mode = ctx.store.get_mode(user_id)
+    ytm_acc = ctx.ytm_accounts
+    ytm_info = ytm_acc.account_info(user_id) if ytm_acc is not None else None
     info: dict[str, Any] = {
+        "mode": mode,
         "connected": False,
         "can_convert": ffmpeg_available(),
         "max_upload_mb": ctx.config.web_max_upload_mb,
+        "providers": {
+            "ym": {"connected": False, "login": None, "has_plus": False},
+            "ytm": {
+                "connected": ytm_info is not None,
+                "auth_type": ytm_info[0] if ytm_info else None,
+                "account_name": ytm_info[1] if ytm_info else None,
+                "can_upload": bool(ytm_info and ytm_info[0] == "browser"),
+                "oauth_available": bool(ytm_acc and ytm_acc.oauth_available),
+            },
+        },
     }
     if ctx.admin.is_admin(user_id):
         info["is_admin"] = True
         info["is_owner"] = ctx.admin.is_owner(user_id)
-    ym = await ctx.accounts.get(user_id)  # не подключиться — 503 с объяснением
-    if ym is not None:
-        info.update(connected=True, login=ym.login, has_plus=ym.has_plus,
-                    upload_target=ctx.store.get_upload_target(user_id), settings=settings_json(ctx, user_id))
+    if mode == "ytm":
+        ytm = await ytm_acc.get(user_id) if ytm_acc is not None else None
+        if ytm is not None:
+            info.update(
+                connected=True,
+                login=ytm.account_name or "YouTube Music",
+                auth_type=ytm.auth_type,
+                can_upload=ytm.can_upload,
+                settings=settings_json(ctx, user_id),
+            )
+        # Не дёргаем сеть Яндекса в режиме YTM, только смотрим подключён ли он в базе
+        ym_stored = ctx.store.get_account(user_id)
+        if ym_stored is not None:
+            info["providers"]["ym"]["connected"] = True
+            info["providers"]["ym"]["login"] = ym_stored[1]
+    else:
+        ym = await ctx.accounts.get(user_id)  # не подключиться — 503 с объяснением
+        if ym is not None:
+            info["providers"]["ym"] = {"connected": True, "login": ym.login, "has_plus": ym.has_plus}
+            info.update(
+                connected=True,
+                login=ym.login,
+                has_plus=ym.has_plus,
+                upload_target=ctx.store.get_upload_target(user_id),
+                settings=settings_json(ctx, user_id),
+            )
     return web.json_response(info)
+
+
+@routes.put("/api/mode")
+async def api_set_mode(request: web.Request) -> web.Response:
+    ctx = _ctx(request)
+    user_id = _user_id(request)
+    body = await _json_body(request)
+    mode = str(body.get("mode") or "").strip().lower()
+    if mode not in ("ym", "ytm"):
+        raise web.HTTPBadRequest(text="Неизвестный режим (ожидается ym или ytm)")
+    ctx.store.set_mode(user_id, mode)
+    return web.json_response({"mode": mode})
 
 
 def settings_json(ctx: WebContext, user_id: int) -> dict[str, Any]:
@@ -514,6 +603,10 @@ async def api_logout(request: web.Request) -> web.Response:
 
 @routes.get("/api/library")
 async def api_library(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        from bot.web.ytm_api import handle_ytm_library
+
+        return await handle_ytm_library(request[YTM])
     ym = request[YM]
     playlists, liked = await asyncio.gather(ym.get_my_playlists(), ym.get_liked_track_ids())
     return web.json_response({
@@ -524,6 +617,10 @@ async def api_library(request: web.Request) -> web.Response:
 
 @routes.get("/api/source/{src}")
 async def api_source(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        from bot.web.ytm_api import handle_ytm_source
+
+        return await handle_ytm_source(request, request[YTM])
     ctx = _ctx(request)
     ym = request[YM]
     user_id = _user_id(request)
@@ -550,6 +647,10 @@ async def api_source(request: web.Request) -> web.Response:
 
 @routes.get("/api/search")
 async def api_search(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        from bot.web.ytm_api import handle_ytm_search
+
+        return await handle_ytm_search(request, request[YTM])
     query = request.query.get("q", "").strip()[:200]
     type_ = request.query.get("type", "track")
     if type_ not in {"track", "album", "artist", "playlist"}:
@@ -574,6 +675,9 @@ async def api_search(request: web.Request) -> web.Response:
 
 @routes.post(r"/api/likes/{track_id:[\w.\-]+}")
 async def api_like(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        await request[YTM].like_track(request.match_info["track_id"])
+        return web.json_response({"liked": True})
     await request[YM].like(request.match_info["track_id"])
     _ctx(request).sources.pop((_user_id(request), "likes", ""))
     return web.json_response({"liked": True})
@@ -581,6 +685,9 @@ async def api_like(request: web.Request) -> web.Response:
 
 @routes.delete(r"/api/likes/{track_id:[\w.\-]+}")
 async def api_unlike(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        await request[YTM].unlike_track(request.match_info["track_id"])
+        return web.json_response({"liked": False})
     await request[YM].unlike(request.match_info["track_id"])
     _ctx(request).sources.pop((_user_id(request), "likes", ""))
     return web.json_response({"liked": False})
@@ -588,6 +695,9 @@ async def api_unlike(request: web.Request) -> web.Response:
 
 @routes.post(r"/api/dislikes/{track_id:[\w.\-]+}")
 async def api_dislike(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        await request[YTM].dislike_track(request.match_info["track_id"])
+        return web.json_response({"disliked": True})
     await request[YM].dislike(request.match_info["track_id"])
     return web.json_response({"disliked": True})
 
@@ -658,19 +768,30 @@ async def api_wave_feedback(request: web.Request) -> web.Response:
 
 @routes.post("/api/playlists")
 async def api_create_playlist(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        from bot.web.ytm_api import ytm_playlist_json
+
+        pl = await request[YTM].create_playlist(_title(await _json_body(request)))
+        return web.json_response(ytm_playlist_json(pl))
     playlist = await request[YM].create_playlist(_title(await _json_body(request)))
     return web.json_response(playlist_json(playlist))
 
 
-@routes.patch(r"/api/playlists/{kind:\d+}")
+@routes.patch(r"/api/playlists/{kind:[\w.\-]+}")
 async def api_rename_playlist(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        await request[YTM].rename_playlist(request.match_info["kind"], _title(await _json_body(request)))
+        return web.json_response({"ok": True})
     playlist = await request[YM].rename_playlist(int(request.match_info["kind"]), _title(await _json_body(request)))
     _ctx(request).invalidate(_user_id(request))
     return web.json_response(playlist_json(playlist) if playlist else {"ok": True})
 
 
-@routes.delete(r"/api/playlists/{kind:\d+}")
+@routes.delete(r"/api/playlists/{kind:[\w.\-]+}")
 async def api_delete_playlist(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        await request[YTM].delete_playlist(request.match_info["kind"])
+        return web.json_response({"ok": True})
     ctx = _ctx(request)
     user_id = _user_id(request)
     kind = int(request.match_info["kind"])
@@ -681,8 +802,15 @@ async def api_delete_playlist(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-@routes.post(r"/api/playlists/{kind:\d+}/tracks")
+@routes.post(r"/api/playlists/{kind:[\w.\-]+}/tracks")
 async def api_add_track(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        body = await _json_body(request)
+        track_id = str(body.get("track_id") or "").strip()
+        if not track_id:
+            raise web.HTTPBadRequest(text="Не указан track_id")
+        await request[YTM].add_to_playlist(request.match_info["kind"], [track_id])
+        return web.json_response({"ok": True})
     ym = request[YM]
     body = await _json_body(request)
     track = await get_track(ym, str(body.get("track_id", "")))
@@ -691,8 +819,15 @@ async def api_add_track(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "title": playlist.title if playlist else None})
 
 
-@routes.delete(r"/api/playlists/{kind:\d+}/tracks/{index:\d+}")
+@routes.delete(r"/api/playlists/{kind:[\w.\-]+}/tracks/{index:\d+}")
 async def api_remove_track(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        track_id = request.query.get("track_id", "")
+        set_video_id = request.query.get("set_video_id", "")
+        if not track_id or not set_video_id:
+            raise web.HTTPBadRequest(text="Для удаления трека из плейлиста YTM нужны track_id и set_video_id")
+        await request[YTM].remove_from_playlist(request.match_info["kind"], track_id, set_video_id)
+        return web.json_response({"ok": True})
     track_id = request.query.get("track_id", "")
     await request[YM].remove_from_playlist(int(request.match_info["kind"]), int(request.match_info["index"]), track_id)
     _ctx(request).invalidate(_user_id(request))
@@ -804,6 +939,13 @@ async def api_set_target(request: web.Request) -> web.Response:
 
 @routes.post(r"/api/tracks/{track_id:[\w.\-]+}/send")
 async def api_send_track(request: web.Request) -> web.Response:
+    if request.get(MODE) == "ytm":
+        ytm = request[YTM]
+        track = await ytm.get_track(request.match_info["track_id"])
+        if track is None:
+            raise web.HTTPNotFound(text="Трек не найден")
+        await _ctx(request).sender.send_ytm(_user_id(request), track, ytm)
+        return web.json_response({"ok": True})
     ym = request[YM]
     track = await get_track(ym, request.match_info["track_id"])
     await _ctx(request).sender.send(_user_id(request), track, ym)
@@ -865,6 +1007,10 @@ async def api_upload(request: web.Request) -> web.Response:
     # Файл целиком лежит в памяти, пока идёт в Яндекс, поэтому принимаем по одному на человека и немного сразу:
     # тело запроса читаем, только когда подошла очередь.
     async with ctx.upload_locks[_user_id(request)], ctx.upload_slots:
+        if request.get(MODE) == "ytm":
+            from bot.web.ytm_api import handle_ytm_upload
+
+            return await handle_ytm_upload(request, request[YTM])
         return await _upload(request, ctx)
 
 
@@ -1049,19 +1195,28 @@ async def _cleanup(app: web.Application) -> None:
 
 def create_app(config: Config, bot: Bot, accounts: Accounts, store: Storage, sender: TrackSender,
                placer: TopPlacer | None = None, admin: Admin | None = None,
-               listening: Listening | None = None, shared: SharedPlaylists | None = None) -> web.Application:
-    from bot.web import admin_api, stats_api, transfer_api  # модули берут CTX и USER отсюда
+               listening: Listening | None = None, shared: SharedPlaylists | None = None,
+               ytm_accounts: YtmAccounts | None = None) -> web.Application:
+    from bot.web import admin_api, stats_api, transfer_api, ytm_api  # модули берут CTX и USER отсюда
     app = web.Application(
         client_max_size=config.web_max_upload_mb * 1024 * 1024,
         middlewares=[compress_middleware, errors_middleware, auth_middleware],
     )
     admin = admin or Admin(config, store, accounts, bot)
+    ytm_accounts = ytm_accounts or YtmAccounts(
+        store,
+        client_id=config.ytm_client_id,
+        client_secret=config.ytm_client_secret,
+        proxy=config.ytm_proxy,
+        max_bitrate=config.max_bitrate,
+    )
     app[CTX] = WebContext(config, bot, accounts, store, sender, MediaSigner(config.bot_token), StaticFiles(STATIC_DIR),
                           placer or TopPlacer(), admin, listening or Listening(store, accounts, admin, bot, config),
-                          shared=shared or SharedPlaylists(store, accounts, bot))
+                          shared=shared or SharedPlaylists(store, accounts, bot), ytm_accounts=ytm_accounts)
     app.add_routes(routes)
     app.add_routes(admin_api.routes)
     app.add_routes(stats_api.routes)
+    app.add_routes(ytm_api.routes)
     transfer_api.setup(app)
     app.on_response_prepare.append(security_headers)
     app.on_startup.append(_startup)

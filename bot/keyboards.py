@@ -8,7 +8,19 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from yandex_music import Playlist, Track
 
-from bot.callbacks import CancelBulkCb, EditCb, MenuCb, NoopCb, PlaylistCb, SearchCb, TrackCb, UploadCb, ViewCb
+from bot.callbacks import (
+    CancelBulkCb,
+    EditCb,
+    MenuCb,
+    ModeCb,
+    NoopCb,
+    PlaylistCb,
+    SearchCb,
+    TrackCb,
+    UploadCb,
+    ViewCb,
+    YtmTrackCb,
+)
 from bot.ym import track_artists, track_title
 
 
@@ -45,8 +57,37 @@ def main_menu(webapp_url: str | None) -> InlineKeyboardMarkup:
     kb.button(text="📊 Моя статистика", callback_data=MenuCb(action="stats"))
     kb.button(text="📌 Куда загружать", callback_data=MenuCb(action="target"))
     kb.button(text="⚙️ Настройки", callback_data=MenuCb(action="account"))
-    kb.adjust(*rows, 2, 1, 2)
+    kb.button(text="🔄 Режим: Яндекс Музыка", callback_data=ModeCb(target="menu"))
+    kb.adjust(*rows, 2, 1, 2, 1)
     return kb.as_markup()
+
+
+def ytm_main_menu(webapp_url: str | None) -> InlineKeyboardMarkup:
+    """Меню для режима YouTube Music."""
+    kb = InlineKeyboardBuilder()
+    rows = [1]
+    if app := app_button(webapp_url):
+        kb.add(app)
+    else:
+        rows = []
+    kb.button(text="❤️ Мне нравится", callback_data=MenuCb(action="likes"))
+    kb.button(text="📃 Плейлисты", callback_data=MenuCb(action="playlists"))
+    kb.button(text="⚙️ Настройки", callback_data=MenuCb(action="account"))
+    kb.button(text="🔄 Режим: YouTube Music", callback_data=ModeCb(target="menu"))
+    kb.adjust(*rows, 2, 1, 1)
+    return kb.as_markup()
+
+
+def ytm_track_actions(track_id: str, liked: bool = False) -> InlineKeyboardMarkup:
+    unlike_cb = YtmTrackCb(action="unlike", track=track_id).pack()
+    like_cb = YtmTrackCb(action="like", track=track_id).pack()
+    like = (
+        InlineKeyboardButton(text="💔 Убрать из любимых", callback_data=unlike_cb)
+        if liked
+        else InlineKeyboardButton(text="❤️ В любимые", callback_data=like_cb)
+    )
+    add = InlineKeyboardButton(text="➕ В плейлист", callback_data=YtmTrackCb(action="add", track=track_id).pack())
+    return InlineKeyboardMarkup(inline_keyboard=[[like, add]])
 
 
 def welcome_menu(webapp_url: str | None) -> InlineKeyboardMarkup:
@@ -54,6 +95,9 @@ def welcome_menu(webapp_url: str | None) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text="🔑 Подключить Яндекс Музыку", callback_data=MenuCb(action="login").pack())]]
     if app := app_button(webapp_url, "🎧 Открыть приложение"):
         rows.append([app])
+    rows.append([
+        InlineKeyboardButton(text="▶️ Переключиться на YouTube Music", callback_data=ModeCb(target="ytm").pack()),
+    ])
     rows.append([InlineKeyboardButton(text="❓ Что умеет бот", callback_data=MenuCb(action="help").pack())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

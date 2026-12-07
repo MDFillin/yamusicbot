@@ -613,13 +613,39 @@
   }
 
   async function logout() {
-    if (!(await confirmAsk('Отключить аккаунт Яндекса? Бот забудет ваш вход, музыка в Яндексе останется.'))) return;
+    const msg = isYtm()
+      ? 'Отключить аккаунт YouTube Music? Бот забудет ваш вход, музыка останется.'
+      : 'Отключить аккаунт Яндекса? Бот забудет ваш вход, музыка в Яндексе останется.';
+    if (!(await confirmAsk(msg))) return;
     try {
-      await api('/api/logout', { method: 'POST' });
+      await api(isYtm() ? '/api/ytm/logout' : '/api/logout', { method: 'POST' });
       stopPlayer();
-      showLogin();
+      await enterApp();
       toast('Аккаунт отключён');
     } catch (e) { fail(e); }
+  }
+
+  // ---------- режим работы (Яндекс Музыка / YouTube Music) ----------
+  const isYtm = () => !!(state.me && state.me.mode === 'ytm');
+
+  async function switchMode(target) {
+    if (!state.me || state.me.mode === target) return;
+    haptic.tap();
+    try {
+      await api('/api/mode', { method: 'PUT', body: { mode: target } });
+      stopPlayer();
+      state.playlists = [];
+      state.liked = new Set();
+      state.libraryLoaded = false;
+      await enterApp();
+    } catch (e) { fail(e); }
+  }
+
+  function modeSwitcher() {
+    const ytm = isYtm();
+    return h('div', { class: 'mode-switch', role: 'tablist', 'aria-label': 'Сервис музыки' },
+      h('button', { class: ytm ? '' : 'active', onclick: () => switchMode('ym') }, 'Яндекс Музыка'),
+      h('button', { class: ytm ? 'active ytm' : '', onclick: () => switchMode('ytm') }, 'YouTube Music'));
   }
 
   // ---------- админ-панель (только для ADMIN_IDS; сервер проверяет это сам, здесь — лишь интерфейс) ----------
@@ -1206,7 +1232,8 @@
   async function removeFromPlaylist(t, ctx, row) {
     if (!(await confirmAsk(`Удалить «${t.title}» из плейлиста?`))) return;
     try {
-      await api(`/api/playlists/${ctx.ownKind}/tracks/${t.index}?track_id=${encodeURIComponent(t.id)}`, { method: 'DELETE' });
+      const sv = t.set_video_id ? `&set_video_id=${encodeURIComponent(t.set_video_id)}` : '';
+      await api(`/api/playlists/${ctx.ownKind}/tracks/${t.index}?track_id=${encodeURIComponent(t.id)}${sv}`, { method: 'DELETE' });
       const i = ctx.tracks.indexOf(t);
       if (i >= 0) ctx.tracks.splice(i, 1);
       ctx.tracks.forEach((x) => { if (x.index > t.index) x.index -= 1; });
@@ -1252,8 +1279,12 @@
     const name = tgUser && tgUser.first_name;
     const gear = h('button', { class: 'gear-btn', 'aria-label': 'Настройки', onclick: () => { haptic.tap(); openSettings(); } }, icon('gear'));
     const shield = isAdmin() ? h('button', { class: 'gear-btn', 'aria-label': 'Админ-панель', onclick: () => { haptic.tap(); openAdmin(); } }, icon('shield')) : null;
-    const chip = h('button', { class: 'chip', onclick: openSettings }, icon('user', 'sm'), state.me.login || 'Аккаунт Яндекса',
-      state.me.has_plus ? h('span', { class: 'badge plus' }, 'Плюс') : h('span', { class: 'badge' }, 'без Плюса'));
+    const ytm = isYtm();
+    const chip = ytm
+      ? h('button', { class: 'chip', onclick: openSettings }, icon('user', 'sm'), state.me.login || 'YouTube Music',
+        h('span', { class: `badge${state.me.can_upload ? ' plus' : ''}` }, state.me.can_upload ? 'браузер' : 'OAuth'))
+      : h('button', { class: 'chip', onclick: openSettings }, icon('user', 'sm'), state.me.login || 'Аккаунт Яндекса',
+        state.me.has_plus ? h('span', { class: 'badge plus' }, 'Плюс') : h('span', { class: 'badge' }, 'без Плюса'));
     const likesSub = h('div', { class: 's' }, '…');
     const likes = h('div', { class: 'likes-tile', role: 'button', onclick: () => push(sourceView('likes', '')) },
       h('div', { class: 'heart' }, icon('heartFill')),
@@ -1281,7 +1312,8 @@
       h('div', { class: 'lib-head' },
         h('div', {}, h('div', { class: 'hello' }, name ? `Привет, ${name} 👋` : 'Привет 👋'), h('h1', { class: 'page-title' }, 'Медиатека')),
         h('div', { class: 'head-btns' }, shield, gear)),
-      chip, wave, likes, statsTile, sharedTile,
+      modeSwitcher(),
+      chip, ytm ? null : wave, likes, ytm ? null : statsTile, ytm ? null : sharedTile,
       h('div', { class: 'section-head' }, h('h2', {}, 'Мои плейлисты'),
         h('button', { class: 'link-btn', onclick: () => createPlaylistSheet() }, icon('plus', 'sm'), 'Создать')),
       grid);
@@ -1304,8 +1336,8 @@
         ...state.playlists.map(tile));
     };
     const refresh = () => loadLibrary().then(() => alive() && draw()).catch(fail);
-    const drawWave = () => { waveSub.textContent = waveSummary(); };
-    loadWave().then(() => alive() && drawWave()).catch(() => {});
+    const drawWave = () => { if (!ytm) waveSub.textContent = waveSummary(); };
+    if (!ytm) loadWave().then(() => alive() && drawWave()).catch(() => {});
     entry.onShow = () => {
       drawWave();
       if (state.libraryLoaded) draw();
@@ -2446,12 +2478,16 @@
     const uploadBar = h('div', { class: 'upload-bar' }, button);
 
     root.append(
-      h('div', { class: 'lib-head' }, h('div', {}, h('div', { class: 'hello' }, 'В вашу Яндекс Музыку'), h('h1', { class: 'page-title' }, 'Загрузка'))),
+      h('div', { class: 'lib-head' }, h('div', {},
+        h('div', { class: 'hello' }, isYtm() ? 'В ваш YouTube Music' : 'В вашу Яндекс Музыку'),
+        h('h1', { class: 'page-title' }, 'Загрузка'))),
       targetBox,
       h('div', { style: 'margin-top:14px' }, dz),
-      h('div', { class: 'hint' }, 'Нажмите на файл, чтобы поменять название, исполнителя, альбом, год или обложку. '
-        + 'Загруженные треки встают в начало плейлиста.'
-        + (state.me.can_convert ? ' Не-MP3 сервер сам переведёт в MP3 320 kbps.' : '')),
+      h('div', { class: 'hint' }, isYtm()
+        ? 'Нажмите на файл, чтобы поменять название, исполнителя, альбом, год или обложку. Треки попадут в раздел «Загрузки» YouTube Music.'
+        : 'Нажмите на файл, чтобы поменять название, исполнителя, альбом, год или обложку. '
+          + 'Загруженные треки встают в начало плейлиста.'
+          + (state.me.can_convert ? ' Не-MP3 сервер сам переведёт в MP3 320 kbps.' : '')),
       listHead, list, uploadBar);
 
     input.addEventListener('change', () => { addFiles(input.files); input.value = ''; });
@@ -2474,6 +2510,21 @@
     const choose = (p) => { up.kind = p.kind; drawTarget(); drawButton(); };
 
     function drawTarget() {
+      if (isYtm()) {
+        if (state.me.can_upload) {
+          put(targetBox, h('div', { class: 'target' },
+            h('div', { class: 'cover' }, icon('cloud')),
+            h('div', { class: 'meta' }, h('div', { class: 'label' }, 'Раздел YouTube Music'),
+              h('div', { class: 'value' }, 'Загруженные треки (до 100 000)'))));
+        } else {
+          put(targetBox, h('button', { class: 'target', onclick: () => showLogin(true) },
+            h('div', { class: 'cover' }, icon('lock')),
+            h('div', { class: 'meta' }, h('div', { class: 'label' }, 'Нужен вход через браузер'),
+              h('div', { class: 'value' }, 'Переподключить YouTube Music')),
+            icon('chevron', 'sm')));
+        }
+        return;
+      }
       if (!state.playlists.length) {
         put(targetBox, h('button', { class: 'target', onclick: () => createPlaylistSheet(choose) },
           h('div', { class: 'cover' }, icon('plus')),
@@ -2556,7 +2607,7 @@
       const todo = up.files.filter((f) => f.status === 'pending' || f.status === 'error').length;
       uploadBar.hidden = !todo && !up.running;
       clear.hidden = up.running || !up.files.some((f) => f.status === 'done');
-      button.disabled = up.running || !todo || up.kind == null;
+      button.disabled = up.running || !todo || (isYtm() ? !state.me.can_upload : up.kind == null);
       put(button, up.running ? h('div', { class: 'spinner inline' }) : icon('upload', 'sm'),
         up.running ? 'Загружаю…' : `Загрузить ${filesWord(todo)}`);
     }
@@ -2574,7 +2625,9 @@
       drawButton();
       if (ok) {
         haptic.ok();
-        toast(`Загружено: ${filesWord(ok)}. Через минуту-другую Яндекс обработает треки, и они встанут в начало плейлиста`, 5000);
+        toast(isYtm()
+          ? `Загружено в YouTube Music: ${filesWord(ok)}`
+          : `Загружено: ${filesWord(ok)}. Через минуту-другую Яндекс обработает треки, и они встанут в начало плейлиста`, 5000);
         loadLibrary().catch(() => {});
       }
     }
@@ -2601,7 +2654,11 @@
           f.message = `Отправляю на сервер… ${Math.round(f.progress * 100)}%`;
           f.redraw();
         };
-        xhr.upload.onload = () => { f.progress = 1; f.message = 'Обрабатываю и загружаю в Яндекс Музыку…'; f.redraw(); };
+        xhr.upload.onload = () => {
+          f.progress = 1;
+          f.message = isYtm() ? 'Обрабатываю и загружаю в YouTube Music…' : 'Обрабатываю и загружаю в Яндекс Музыку…';
+          f.redraw();
+        };
         xhr.onload = () => {
           let data = {};
           try { data = JSON.parse(xhr.responseText); } catch (_) { /* не JSON */ }
@@ -2645,8 +2702,13 @@
 
     function intro(error) {
       stop();
+      if (isYtm()) {
+        introYtm(error);
+        return;
+      }
       const btn = h('button', { class: 'btn block big', onclick: () => begin(btn) }, icon('key', 'sm'), 'Получить код для входа');
       put(box,
+        modeSwitcher(),
         h('div', { class: 'login-logo' }, icon('music')),
         h('h1', {}, switching ? 'Другой аккаунт' : 'Подключите Яндекс Музыку'),
         h('p', { class: 'lead' }, 'Бот работает с вашим собственным аккаунтом Яндекса. Вход — на странице Яндекса, пароль бот не видит.'),
@@ -2657,6 +2719,104 @@
           h('li', {}, icon('download'), 'Скачивание треков в MP3'),
           h('li', {}, icon('upload'), 'Загрузка своих файлов в Яндекс Музыку'),
           h('li', {}, icon('lock'), 'Отключить аккаунт можно в любой момент')));
+    }
+
+    function introYtm(error) {
+      const ytmProv = (state.me && state.me.providers && state.me.providers.ytm) || {};
+      const oauthBtn = ytmProv.oauth_available
+        ? h('button', { class: 'btn block big', onclick: () => beginYtmOAuth(oauthBtn) }, icon('key', 'sm'), 'Войти по коду (Google OAuth)')
+        : null;
+      const ta = h('textarea', {
+        class: 'ytm-headers-box',
+        rows: 4,
+        placeholder: 'Вставьте Copy as cURL или Request Headers с music.youtube.com…',
+      });
+      const brBtn = h('button', { class: 'btn block', onclick: () => submitYtmBrowser(brBtn, ta) }, icon('upload', 'sm'), 'Войти через браузер (с загрузкой треков)');
+      put(box,
+        modeSwitcher(),
+        h('div', { class: 'login-logo' }, icon('music')),
+        h('h1', {}, switching ? 'Сменить аккаунт YouTube Music' : 'Подключите YouTube Music'),
+        h('p', { class: 'lead' }, 'Медиатека, поиск, лайки, плейлисты, плеер, скачивание MP3 и загрузка своих треков.'),
+        error ? h('div', { class: 'login-error' }, error) : null,
+        oauthBtn,
+        h('div', { class: 'ytm-browser-card' },
+          h('div', { class: 'ytm-browser-title' }, 'Вход через браузер (открывает загрузку своих треков)'),
+          h('div', { class: 'hint' }, 'music.youtube.com → F12 → Network → запрос browse → Copy as cURL'),
+          ta, brBtn),
+        back);
+    }
+
+    async function submitYtmBrowser(btn, ta) {
+      const headers = ta.value.trim();
+      if (!headers) { introYtm('Вставьте заголовки или Copy as cURL из браузера'); return; }
+      btn.disabled = true;
+      haptic.tap();
+      try {
+        await api('/api/ytm/login/browser', { method: 'POST', body: { headers } });
+        haptic.ok();
+        toast('YouTube Music подключён 🎉');
+        enterApp();
+      } catch (e) {
+        haptic.err();
+        introYtm(e.message);
+      }
+    }
+
+    async function beginYtmOAuth(btn) {
+      btn.disabled = true;
+      haptic.tap();
+      try {
+        pendingYtm(await api('/api/ytm/login/oauth', { method: 'POST' }));
+      } catch (e) {
+        haptic.err();
+        introYtm(e.message);
+      }
+    }
+
+    function pendingYtm(s) {
+      const code = h('button', { class: 'code', 'aria-label': 'Скопировать код', onclick: () => copyText(s.code) },
+        [...s.code].map((ch) => h('span', {}, ch)));
+      const left = h('span', { class: 'left' });
+      put(box,
+        h('div', { class: 'login-logo sm' }, icon('key')),
+        h('h1', {}, 'Вход в YouTube Music'),
+        h('ol', { class: 'steps' },
+          h('li', {}, h('b', {}, 'Откройте страницу Google'),
+            h('button', { class: 'btn block', onclick: () => openLink(s.url) }, icon('external', 'sm'), s.url.replace(/^https?:\/\//, ''))),
+          h('li', {}, h('b', {}, 'Введите код'), code, h('div', { class: 'hint' }, 'Нажмите на код, чтобы скопировать')),
+          h('li', {}, h('b', {}, 'Подтвердите вход'), h('div', { class: 'hint' }, 'Приложение само поймёт, что всё готово'))),
+        h('div', { class: 'waiting' }, h('div', { class: 'spinner inline' }), 'Жду подтверждения', left),
+        h('button', { class: 'link-btn center', onclick: () => { stop(); api('/api/ytm/login/oauth', { method: 'DELETE' }).catch(() => {}); introYtm(); } }, 'Отмена'));
+
+      const expiresAt = Date.now() + s.expires_in * 1000;
+      let ticks = 0;
+      let polling = false;
+      stop();
+      timer = setInterval(async () => {
+        if (!alive()) { stop(); return; }
+        left.textContent = ` · ${fmtTime((expiresAt - Date.now()) / 1000)}`;
+        ticks += 1;
+        if (ticks % 3 || polling) return;
+        polling = true;
+        try {
+          const st = await api('/api/ytm/login/oauth');
+          if (!alive()) return;
+          if (st.status === 'done') {
+            stop();
+            haptic.ok();
+            toast('YouTube Music подключён 🎉');
+            enterApp();
+          } else if (st.status === 'failed') {
+            introYtm(st.error);
+          } else if (st.status !== 'pending') {
+            introYtm();
+          }
+        } catch (_) {
+          /* сеть моргнула */
+        } finally {
+          polling = false;
+        }
+      }, 1000);
     }
 
     async function begin(btn) {
@@ -3004,6 +3164,8 @@
     state.libraryLoaded = false;
     $('#tabs').hidden = false;
     document.body.classList.remove('no-tabs');
+    const transferTab = document.querySelector('#tabs button[data-tab="transfer"]');
+    if (transferTab) transferTab.hidden = isYtm();
     setTab('library');
     const wantsStats = new URLSearchParams(location.search).get('stats');
     if (wantsAdmin) openAdmin();

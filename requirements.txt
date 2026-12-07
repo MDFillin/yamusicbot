@@ -5,3 +5,5 @@ yandex-music==3.0.0
 mutagen==1.48.1
 python-dotenv==1.2.3
 cryptography==50.0.1
+ytmusicapi>=1.11.0
+yt-dlp>=2025.12.0

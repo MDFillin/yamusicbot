@@ -1,8 +1,8 @@
 FROM python:3.12-slim
 
-# ffmpeg нужен, чтобы конвертировать FLAC/M4A/WAV и т.п. в MP3 перед загрузкой в Яндекс Музыку
+# ffmpeg нужен для конвертации/тегов аудио, nodejs — JS-рантайм для yt-dlp (YouTube Music)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

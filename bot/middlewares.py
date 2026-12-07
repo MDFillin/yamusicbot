@@ -22,8 +22,10 @@ from aiogram.types import (
 
 from bot.accounts import Accounts
 from bot.admin import Admin
-from bot.callbacks import MenuCb
+from bot.callbacks import MenuCb, ModeCb, YtmAuthCb
 from bot.ym import YandexNotReady
+from bot.ytm import YtmNotReady
+from bot.ytm_accounts import YtmAccounts
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +33,10 @@ LOGIN_NEEDED = (
     "🔑 <b>Сначала подключите Яндекс Музыку</b>\n\n"
     "Бот работает с вашим собственным аккаунтом Яндекса. Вход — через страницу Яндекса, "
     "пароль бот не видит. Это займёт минуту."
+)
+YTM_LOGIN_NEEDED = (
+    "🔑 <b>Сначала подключите YouTube Music</b>\n\n"
+    "Вы сейчас в режиме <b>YouTube Music</b>. Подключите свой аккаунт или переключитесь обратно на Яндекс Музыку."
 )
 YANDEX_PROBLEM = "⚠️ <b>Не получается подключиться к вашей Яндекс Музыке</b>\n\n{reason}"
 YANDEX_DOWN = "📡 <b>Яндекс Музыка сейчас недоступна</b>\n\n{reason}"
@@ -41,6 +47,13 @@ def login_button(text: str = "🔑 Подключить Яндекс Музык�
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=text, callback_data=MenuCb(action="login").pack()),
     ]])
+
+
+def ytm_login_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔑 Подключить YouTube Music", callback_data=YtmAuthCb(action="menu").pack())],
+        [InlineKeyboardButton(text="🎵 Переключиться на Яндекс Музыку", callback_data=ModeCb(target="ym").pack())],
+    ])
 
 
 class AccountMiddleware(BaseMiddleware):
@@ -59,7 +72,36 @@ class AccountMiddleware(BaseMiddleware):
     ) -> Any:
         user = data.get("event_from_user")
         accounts: Accounts = data["accounts"]
+        ytm_accounts: YtmAccounts | None = data.get("ytm_accounts")
+        store = data.get("store")
         public = bool(get_flag(data, "public"))
+        mode = store.get_mode(user.id) if (user is not None and store is not None) else "ym"
+        data["mode"] = mode
+
+        if mode == "ytm":
+            ytm, ytm_error = None, None
+            if user is not None and ytm_accounts is not None:
+                try:
+                    ytm = await ytm_accounts.get(user.id)
+                except YtmNotReady as e:
+                    ytm_error = str(e)
+            if ytm is None and not public:
+                if ytm_error:
+                    await _tell(event, f"⚠️ {html.escape(ytm_error)}", ytm_login_button(), alert=f"⚠️ {ytm_error}")
+                else:
+                    await _tell(
+                        event,
+                        YTM_LOGIN_NEEDED,
+                        ytm_login_button(),
+                        alert="🔑 Сначала подключите YouTube Music: /login",
+                    )
+                return None
+            data["ym"] = None
+            data["ym_error"] = None
+            data["ytm"] = ytm
+            data["ytm_error"] = ytm_error
+            return await handler(event, data)
+
         ym, error, network, busy = None, None, False, False
         if user is not None:
             try:
@@ -81,6 +123,8 @@ class AccountMiddleware(BaseMiddleware):
 
         data["ym"] = ym
         data["ym_error"] = error
+        data["ytm"] = ytm_accounts.client(user.id) if (user is not None and ytm_accounts is not None) else None
+        data["ytm_error"] = None
         return await handler(event, data)
 
 

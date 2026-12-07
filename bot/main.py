@@ -44,6 +44,8 @@ from bot.shared import SharedPlaylists
 from bot.storage import Storage
 from bot.web.app import create_app
 from bot.ym import YANDEX_BUSY, YANDEX_UNREACHABLE, close_api_session, is_busy, is_network_error
+from bot.ytm import YtmAuthError, YtmError, YtmNotReady
+from bot.ytm_accounts import YtmAccounts
 
 log = logging.getLogger("bot")
 
@@ -71,14 +73,23 @@ def build_bot(config: Config) -> Bot:
 
 def build_dependencies(config: Config, bot: Bot, accounts: Accounts, store: Storage,
                        placer: TopPlacer | None = None, admin: Admin | None = None,
-                       listening: Listening | None = None, shared: SharedPlaylists | None = None) -> dict[str, Any]:
-    """Объекты, которые aiogram подставляет в обработчики по имени аргумента (ym — AccountMiddleware)."""
+                       listening: Listening | None = None, shared: SharedPlaylists | None = None,
+                       ytm_accounts: YtmAccounts | None = None) -> dict[str, Any]:
+    """Объекты, которые aiogram подставляет в обработчики по имени аргумента (ym/ytm — AccountMiddleware)."""
     admin = admin or Admin(config, store, accounts, bot)
     listening = listening or Listening(store, accounts, admin, bot, config)
+    ytm_accounts = ytm_accounts or YtmAccounts(
+        store,
+        client_id=config.ytm_client_id,
+        client_secret=config.ytm_client_secret,
+        proxy=config.ytm_proxy,
+        max_bitrate=config.max_bitrate,
+    )
     return {
         "shared": shared or SharedPlaylists(store, accounts, bot),
         "config": config,
         "accounts": accounts,
+        "ytm_accounts": ytm_accounts,
         "store": store,
         "admin": admin,
         "listening": listening,
@@ -90,9 +101,12 @@ def build_dependencies(config: Config, bot: Bot, accounts: Accounts, store: Stor
 
 def build_dispatcher(config: Config, bot: Bot, accounts: Accounts, store: Storage,
                      placer: TopPlacer | None = None, admin: Admin | None = None,
-                     listening: Listening | None = None, shared: SharedPlaylists | None = None) -> Dispatcher:
-    dp = Dispatcher(storage=MemoryStorage(),
-                    **build_dependencies(config, bot, accounts, store, placer, admin, listening, shared))
+                     listening: Listening | None = None, shared: SharedPlaylists | None = None,
+                     ytm_accounts: YtmAccounts | None = None) -> Dispatcher:
+    dp = Dispatcher(
+        storage=MemoryStorage(),
+        **build_dependencies(config, bot, accounts, store, placer, admin, listening, shared, ytm_accounts),
+    )
 
     # Кто пользуется ботом; заблокированных, а в техработы — всех, кроме админов, дальше не пускаем.
     dp.update.outer_middleware(AccessMiddleware())
@@ -124,6 +138,13 @@ def build_dispatcher(config: Config, bot: Bot, accounts: Accounts, store: Storag
         elif isinstance(event.exception, YandexMusicError):
             log.warning("Ошибка Яндекс Музыки при обработке апдейта: %r", event.exception)
             text = f"⚠️ Яндекс Музыка ответила ошибкой: {html.escape(str(event.exception)[:200])}. Попробуйте ещё раз."
+        elif isinstance(event.exception, YtmAuthError):
+            if user is not None and "ytm_accounts" in dp:
+                await dp["ytm_accounts"].reset(user.id)
+            text = "⚠️ YouTube Music отклонил вход — подключите аккаунт заново: /login"
+        elif isinstance(event.exception, (YtmNotReady, YtmError)):
+            log.warning("Ошибка YouTube Music при обработке апдейта: %r", event.exception)
+            text = f"⚠️ {html.escape(str(event.exception)[:200])}"
         else:
             # Подробности — только в лог: бот открыт всем, внутренности сервера им ни к чему. Код поможет найти запись.
             ref = secrets.token_hex(3)
@@ -144,8 +165,8 @@ def build_dispatcher(config: Config, bot: Bot, accounts: Accounts, store: Storag
 
 async def start_web(config: Config, bot: Bot, accounts: Accounts, store: Storage,
                     sender: TrackSender, placer: TopPlacer, admin: Admin, listening: Listening,
-                    shared: SharedPlaylists) -> web.AppRunner:
-    app = create_app(config, bot, accounts, store, sender, placer, admin, listening, shared)
+                    shared: SharedPlaylists, ytm_accounts: YtmAccounts | None = None) -> web.AppRunner:
+    app = create_app(config, bot, accounts, store, sender, placer, admin, listening, shared, ytm_accounts=ytm_accounts)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, config.web_host, config.web_port).start()
@@ -227,10 +248,17 @@ async def main() -> None:
         sys.exit(f"Ошибка настройки: {e}")
     store = Storage(config.data_dir / "bot.db", cipher)
     accounts = Accounts(store, max_bitrate=config.max_bitrate)
+    ytm_accounts = YtmAccounts(
+        store,
+        client_id=config.ytm_client_id,
+        client_secret=config.ytm_client_secret,
+        proxy=config.ytm_proxy,
+        max_bitrate=config.max_bitrate,
+    )
     if imported := accounts.import_legacy_token(config.legacy_ym_token, config.legacy_users):
         log.info("Токен из YANDEX_MUSIC_TOKEN привязан к пользователям %s. Переменные YANDEX_MUSIC_TOKEN и "
                  "ALLOWED_USERS больше не нужны — их можно убрать из .env.", ", ".join(map(str, imported)))
-    log.info("Подключённых аккаунтов Яндекса: %s", store.account_count())
+    log.info("Подключённых аккаунтов: Яндекс %s, YouTube Music %s", store.account_count(), store.ytm_account_count())
 
     placer = TopPlacer()  # общий для бота и приложения: загрузки встают в начало плейлиста
     admin = Admin(config, store, accounts, bot)  # один на бота и приложение: настройки, рассылка, журнал
@@ -244,8 +272,8 @@ async def main() -> None:
     listening = Listening(store, accounts, admin, bot, config)  # статистика прослушиваний: сбор и итоги
     listening.live = LiveTracker(store, accounts, admin, listening)  # каждое прослушивание вживую (Ynison)
     shared = SharedPlaylists(store, accounts, bot)  # общие плейлисты: бот держит плейлисты участников одинаковыми
-    dp = build_dispatcher(config, bot, accounts, store, placer, admin, listening, shared)
-    runner = await start_web(config, bot, accounts, store, dp["sender"], placer, admin, listening, shared)
+    dp = build_dispatcher(config, bot, accounts, store, placer, admin, listening, shared, ytm_accounts)
+    runner = await start_web(config, bot, accounts, store, dp["sender"], placer, admin, listening, shared, ytm_accounts)
     listening.start()
     listening.live.start()
     shared.start()
@@ -262,6 +290,7 @@ async def main() -> None:
         await runner.cleanup()
         await placer.close()
         await accounts.close()
+        await ytm_accounts.close()
         await close_api_session()
         store.close()
         await bot.session.close()

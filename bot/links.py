@@ -47,3 +47,30 @@ def parse_link(text: str) -> YMLink | None:
             artist=g.get("artist"),
         )
     return None
+
+
+# ---------- ссылки YouTube / YouTube Music ----------
+
+YtmLinkKind = Literal["track", "playlist", "album", "artist"]
+
+_YTM_PATTERNS: list[tuple[YtmLinkKind, re.Pattern[str]]] = [
+    ("track", re.compile(r"(?:https?://)?(?:music\.|www\.|m\.)?youtube\.com/watch\?[^\s#]*\bv=(?P<id>[\w\-]{11})")),
+    ("track", re.compile(r"(?:https?://)?youtu\.be/(?P<id>[\w\-]{11})")),
+    ("playlist", re.compile(r"(?:https?://)?(?:music\.|www\.)?youtube\.com/playlist\?[^\s#]*\blist=(?P<id>[\w\-]+)")),
+    ("album", re.compile(r"(?:https?://)?music\.youtube\.com/browse/(?P<id>MPREb_[\w\-]+)")),
+    ("artist", re.compile(r"(?:https?://)?music\.youtube\.com/channel/(?P<id>UC[\w\-]+)")),
+]
+
+
+@dataclass(frozen=True)
+class YtmLink:
+    kind: YtmLinkKind
+    id: str
+
+
+def parse_ytm_link(text: str) -> YtmLink | None:
+    for kind, pattern in _YTM_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            return YtmLink(kind=kind, id=m.group("id"))
+    return None

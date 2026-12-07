@@ -4,6 +4,7 @@ from aiogram.types import BotCommand
 
 COMMANDS = [
     BotCommand(command="app", description="🎧 Открыть медиатеку"),
+    BotCommand(command="mode", description="🔄 Режим: Яндекс Музыка / YouTube Music"),
     BotCommand(command="likes", description="❤️ Мне нравится"),
     BotCommand(command="playlists", description="📃 Мои плейлисты"),
     BotCommand(command="stats", description="📊 Моя статистика прослушиваний"),
@@ -13,7 +14,7 @@ COMMANDS = [
     BotCommand(command="shared", description="🤝 Общие плейлисты с друзьями"),
     BotCommand(command="menu", description="🏠 Главное меню"),
     BotCommand(command="settings", description="⚙️ Настройки: качество, аккаунт"),
-    BotCommand(command="login", description="🔑 Подключить Яндекс Музыку"),
+    BotCommand(command="login", description="🔑 Подключить аккаунт"),
     BotCommand(command="logout", description="🚪 Отключить аккаунт"),
     BotCommand(command="help", description="❓ Справка"),
     BotCommand(command="cancel", description="Отменить действие"),

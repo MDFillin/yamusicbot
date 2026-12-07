@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS accounts (
     login TEXT,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ytm_accounts (
+    user_id INTEGER PRIMARY KEY,   -- Telegram ID
+    auth_type TEXT NOT NULL,       -- oauth | browser
+    credentials TEXT NOT NULL,     -- JSON учётных данных YouTube Music, зашифрованный (bot/crypto.py)
+    account_name TEXT,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS upload_targets (
     user_id INTEGER PRIMARY KEY,
     kind INTEGER NOT NULL
@@ -398,6 +405,51 @@ class Storage:
 
     def account_count(self) -> int:
         return self._one("SELECT COUNT(*) FROM accounts")[0]
+
+    # ---------- аккаунты YouTube Music и активный режим (ym | ytm) ----------
+
+    def get_ytm_account(self, user_id: int) -> tuple[str, dict, str | None] | None:
+        """(auth_type, credentials, account_name) или None, если YouTube Music не подключён."""
+        row = self._one("SELECT auth_type, credentials, account_name FROM ytm_accounts WHERE user_id = ?", user_id)
+        if row is None:
+            return None
+        try:
+            creds = json.loads(self._cipher.decrypt(row[1]))
+        except (KeyMismatch, ValueError):
+            log.error("Вход в YouTube Music пользователя %s не расшифровывается — нужно войти заново", user_id)
+            return None
+        if not isinstance(creds, dict):
+            return None
+        return row[0], creds, row[2]
+
+    def set_ytm_account(self, user_id: int, auth_type: str, credentials: dict, account_name: str | None = None) -> None:
+        if auth_type not in ("oauth", "browser"):
+            raise ValueError(f"Unsupported YTM auth_type: {auth_type}")
+        now = int(time.time())
+        self._db.execute(
+            "INSERT INTO ytm_accounts (user_id, auth_type, credentials, account_name, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id) DO UPDATE SET auth_type = excluded.auth_type, "
+            "credentials = excluded.credentials, account_name = excluded.account_name",
+            (user_id, auth_type, self._cipher.encrypt(json.dumps(credentials, ensure_ascii=False)), account_name, now),
+        )
+        self._db.execute("INSERT OR IGNORE INTO users (user_id, first_seen, last_seen) VALUES (?, ?, ?)",
+                         (user_id, now, now))
+
+    def delete_ytm_account(self, user_id: int) -> bool:
+        return bool(self._db.execute("DELETE FROM ytm_accounts WHERE user_id = ?", (user_id,)).rowcount)
+
+    def ytm_account_count(self) -> int:
+        return self._one("SELECT COUNT(*) FROM ytm_accounts")[0]
+
+    def get_mode(self, user_id: int) -> str:
+        """Активный режим пользователя: 'ym' (Яндекс Музыка) или 'ytm' (YouTube Music)."""
+        return "ytm" if self.get_setting(user_id, "mode") == "ytm" else "ym"
+
+    def set_mode(self, user_id: int, mode: str) -> None:
+        if mode not in ("ym", "ytm"):
+            raise ValueError(f"Unsupported mode: {mode}")
+        self.set_setting(user_id, "mode", mode)
 
     # ---------- кэш file_id: один раз скачанный трек повторно отправляется мгновенно ----------
 
