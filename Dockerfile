@@ -1,9 +1,10 @@
 FROM python:3.12-slim
 
-# ffmpeg нужен для конвертации/тегов аудио, nodejs — JS-рантайм для yt-dlp (YouTube Music)
+# ffmpeg нужен для конвертации/тегов аудио, deno — JS-рантайм для yt-dlp (YouTube Music / UGC)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg nodejs \
+    && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
 WORKDIR /app
 COPY requirements.txt .
