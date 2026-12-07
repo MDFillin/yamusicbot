@@ -66,6 +66,8 @@
     wave: '<path d="M2 9c2.5-3 4.5-3 7 0s4.5 3 7 0 3.5-3 6-1"/><path d="M2 15c2.5-3 4.5-3 7 0s4.5 3 7 0 3.5-3 6-1"/>',
     dislike: '<path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.7a2 2 0 0 0-2 1.7l-1.4 9A2 2 0 0 0 4.3 15z"/><path d="M17 2h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"/>',
     save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+    radio: '<circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/>',
+    lyrics: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3M8 22h8"/>',
   };
 
   function icon(name, cls = '') {
@@ -1239,6 +1241,7 @@
         menuRow('plus', 'Добавить в плейлист', () => addToPlaylistSheet(t)),
         t.album_id && menuRow('disc', 'Открыть альбом', () => push(sourceView('alb', t.album_id))),
         t.artist_id && menuRow('user', 'Открыть исполнителя', () => push(sourceView('art', t.artist_id))),
+        isYtm() && !t.is_upload && menuRow('radio', 'Радио по треку', () => startYtmRadio({ videoId: t.id, title: `Радио · ${t.title}` })),
         ctx && ctx.ownKind != null && menuRow('trash', 'Удалить из плейлиста', () => removeFromPlaylist(t, ctx, row), 'danger'),
         isYtm() && t.is_upload && t.entity_id && menuRow('trash', 'Удалить из загрузок', () => deleteUpload(t, ctx, row), 'danger')),
     ]);
@@ -1326,6 +1329,12 @@
       h('div', { class: 'meta' }, h('div', { class: 't' }, 'Моя волна'), waveSub),
       h('button', { class: 'tile-play', 'aria-label': 'Слушать', onclick: (e) => { e.stopPropagation(); haptic.tap(); startWave(); } },
         icon('play')));
+    const ytmRadioTile = h('div', { class: 'likes-tile wave-tile ytm-radio-tile', role: 'button', onclick: () => { haptic.tap(); ytmMixesSheet(); } },
+      h('div', { class: 'heart' }, icon('radio')),
+      h('div', { class: 'meta' }, h('div', { class: 't' }, 'Радио и миксы'),
+        h('div', { class: 's' }, 'Супермикс и персональные подборки')),
+      h('button', { class: 'tile-play', 'aria-label': 'Слушать', onclick: (e) => { e.stopPropagation(); haptic.tap(); startYtmRadio({}); } },
+        icon('play')));
     const grid = h('div', { class: 'grid' }, skTiles(4));
     const statsTile = h('button', { class: 'row stats-tile', onclick: () => { haptic.tap(); openStats('week'); } },
       h('span', { class: 'set-icon' }, icon('chart', 'sm')),
@@ -1342,7 +1351,7 @@
         h('div', {}, h('div', { class: 'hello' }, name ? `Привет, ${name} 👋` : 'Привет 👋'), h('h1', { class: 'page-title' }, 'Медиатека')),
         h('div', { class: 'head-btns' }, shield, gear)),
       modeSwitcher(),
-      chip, ytm ? null : wave, likes, ytm ? null : statsTile, ytm ? null : sharedTile,
+      chip, ytm ? ytmRadioTile : wave, likes, ytm ? null : statsTile, ytm ? null : sharedTile,
       h('div', { class: 'section-head' }, h('h2', {}, 'Мои плейлисты'),
         h('button', { class: 'link-btn', onclick: () => createPlaylistSheet() }, icon('plus', 'sm'), 'Создать')),
       grid);
@@ -1505,6 +1514,114 @@
       toast('Больше не поставим');
       step(1);
     } catch (e) { fail(e); }
+  }
+
+  // ---------- Радио и миксы YouTube Music ----------
+  const ytmMixesCache = { items: null, at: 0 };
+
+  async function ytmMixesSheet() {
+    const body = h('div', { class: 'card list mixes-list' }, skRows(4));
+    const cur = current();
+    const curBtn = cur && cur.provider === 'ytm' && !cur.is_upload
+      ? h('button', { class: 'btn secondary mixes-cur', onclick: () => {
+        closeSheet();
+        startYtmRadio({ videoId: cur.id, title: `Радио · ${cur.title}` });
+      } }, icon('radio', 'sm'), `Радио по «${cur.title}»`)
+      : null;
+
+    openSheet([
+      h('div', { class: 'sheet-head' },
+        h('div', { class: 'sheet-title' }, 'Радио и миксы YTM'),
+        h('button', { class: 'icon-btn', 'aria-label': 'Обновить', onclick: () => loadMixes(true) }, icon('refresh', 'sm'))),
+      curBtn,
+      body,
+    ], 'mixes-sheet');
+
+    async function loadMixes(force = false) {
+      if (!force && ytmMixesCache.items && Date.now() - ytmMixesCache.at < 180000) {
+        drawMixes(ytmMixesCache.items);
+        return;
+      }
+      put(body, skRows(4));
+      try {
+        const r = await api(`/api/ytm/mixes${force ? '?refresh=1' : ''}`);
+        ytmMixesCache.items = r.mixes || [];
+        ytmMixesCache.at = Date.now();
+        drawMixes(ytmMixesCache.items);
+      } catch (e) {
+        put(body, emptyEl('radio', e.message || 'Не удалось загрузить миксы'));
+      }
+    }
+
+    function drawMixes(mixes) {
+      if (!mixes.length) {
+        put(body, emptyEl('radio', 'Персональные миксы пока не нашлись'));
+        return;
+      }
+      put(body, ...mixes.map((m) => h('button', { class: 'row mix-row', onclick: () => {
+        haptic.tap();
+        closeSheet();
+        startYtmRadio({ playlistId: m.id, title: m.title });
+      } },
+      coverEl(m.cover, '', 'radio'),
+      h('div', { class: 'meta' },
+        h('div', { class: 'title' }, m.title),
+        h('div', { class: 'sub' }, m.subtitle || 'Подборка YouTube Music')),
+      icon('play', 'sm'))));
+    }
+
+    loadMixes(false);
+  }
+
+  async function startYtmRadio({ videoId = '', playlistId = '', title = 'Радио YouTube Music' } = {}) {
+    unlockAudio();
+    toast(title ? `Включаю «${title}»…` : 'Включаю радио…');
+    try {
+      const r = await api('/api/ytm/radio', { method: 'POST', body: { video_id: videoId, playlist_id: playlistId } });
+      const tracks = (r.tracks || []).filter((t) => t.available);
+      if (!tracks.length) { restoreAfterUnlock(); toast('YouTube Music не вернул треки для этого радио'); return; }
+      Object.assign(player, {
+        queue: tracks, original: null, index: 0, shuffle: false, repeat: 'off', wave: null,
+        ytmRadio: {
+          seedVideoId: videoId || null,
+          playlistId: r.playlist_id || playlistId || null,
+          title: title || 'Радио YouTube Music',
+          loading: null,
+        },
+      });
+      start();
+    } catch (e) { restoreAfterUnlock(); fail(e); }
+  }
+
+  function ytmRadioMore() {
+    const rad = player.ytmRadio;
+    if (!rad) return Promise.resolve(false);
+    if (!rad.loading) {
+      const exclude = player.queue.map((t) => t.id).slice(-80);
+      const lastId = player.queue.length ? player.queue[player.queue.length - 1].id : '';
+      const payload = rad.playlistId
+        ? { playlist_id: rad.playlistId, exclude }
+        : { video_id: rad.seedVideoId || lastId, exclude };
+      rad.loading = api('/api/ytm/radio', { method: 'POST', body: payload })
+        .then(async (r) => {
+          if (player.ytmRadio !== rad) return false;
+          let have = new Set(player.queue.map((t) => t.id));
+          let fresh = (r.tracks || []).filter((t) => t.available && !have.has(t.id));
+          // Если микс закончился — продолжаем бесконечное радио от последнего трека очереди
+          if (!fresh.length && lastId) {
+            const r2 = await api('/api/ytm/radio', { method: 'POST', body: { video_id: lastId, exclude } });
+            if (player.ytmRadio !== rad) return false;
+            have = new Set(player.queue.map((t) => t.id));
+            fresh = (r2.tracks || []).filter((t) => t.available && !have.has(t.id));
+            if (r2.playlist_id) rad.playlistId = r2.playlist_id;
+          }
+          player.queue.push(...fresh);
+          return fresh.length > 0;
+        })
+        .catch(() => false)
+        .finally(() => { rad.loading = null; });
+    }
+    return rad.loading;
   }
 
   // ---------- перенос между сервисами (bot/transfer.py) ----------
@@ -2931,8 +3048,9 @@
   // ---------- плеер ----------
   const audio = $('#audio');
   const playerBar = $('#player');
-  const player = { queue: [], original: null, index: -1, shuffle: false, repeat: 'off', wave: null };
+  const player = { queue: [], original: null, index: -1, shuffle: false, repeat: 'off', wave: null, ytmRadio: null };
   let now = null; // элементы открытого полноэкранного плеера
+  const lyricsCache = new Map();
 
   const current = () => player.queue[player.index];
 
@@ -2972,6 +3090,7 @@
       Object.assign(player, { original: null, queue: queue.slice(), index, shuffle: false });
     }
     player.wave = null;
+    player.ytmRadio = null;
     start();
   }
 
@@ -2987,6 +3106,7 @@
       waveFeedback('trackStarted', t);
       if (player.index >= player.queue.length - 2) waveMore();
     }
+    if (player.ytmRadio && player.index >= player.queue.length - 3) ytmRadioMore();
     // Тихо прогреваем stream URL следующего трека YTM, чтобы переключение было мгновенным
     if (t.provider === 'ytm') {
       const next = player.queue[player.index + 1];
@@ -3011,6 +3131,15 @@
       waveFeedback(auto ? 'trackFinished' : 'skip', current(), audio.currentTime);
       if (player.index + 1 >= player.queue.length) { // порция кончилась — дождёмся следующей
         waveMore().then((more) => { if (more && player.wave) { player.index += 1; start(); } else drawBar(); });
+        return true;
+      }
+      player.index += 1;
+      start();
+      return true;
+    }
+    if (player.ytmRadio && delta > 0) {
+      if (player.index + 1 >= player.queue.length) {
+        ytmRadioMore().then((more) => { if (more && player.ytmRadio) { player.index += 1; start(); } else drawBar(); });
         return true;
       }
       player.index += 1;
@@ -3061,7 +3190,7 @@
   function stopPlayer() {
     audio.pause();
     audio.removeAttribute('src');
-    Object.assign(player, { queue: [], original: null, index: -1, wave: null });
+    Object.assign(player, { queue: [], original: null, index: -1, wave: null, ytmRadio: null });
     drawBar();
   }
 
@@ -3091,6 +3220,113 @@
       now.seek.value = Math.floor(audio.currentTime);
       now.cur.textContent = fmtTime(audio.currentTime);
       now.total.textContent = fmtTime(d);
+      updateLyricsSync();
+    }
+  }
+
+  function updateLyricsSync(forceScroll = false) {
+    if (!now || !now.lyricsOpen || !now.lyricsData || !now.lyricsData.synced) return;
+    const lines = now.lyricsData.lines || [];
+    if (!lines.length || !now.lineEls.length) return;
+    const pos = audio.currentTime + 0.15;
+    let idx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].t <= pos) idx = i;
+      else break;
+    }
+    if (idx === now.activeLineIdx && !forceScroll) return;
+    now.activeLineIdx = idx;
+    now.lineEls.forEach((el, k) => {
+      el.classList.toggle('active', k === idx);
+      el.classList.toggle('past', idx >= 0 && k < idx);
+    });
+    if (idx >= 0 && (forceScroll || Date.now() - now.userScrolledAt > 3000)) {
+      const box = now.lyricsBox;
+      const el = now.lineEls[idx];
+      const top = Math.max(0, el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2);
+      box.scrollTo({ top, behavior: forceScroll ? 'auto' : 'smooth' });
+    }
+  }
+
+  function renderLyricsView(data) {
+    if (!now) return;
+    now.lyricsData = data;
+    now.lineEls = [];
+    now.activeLineIdx = -1;
+    const box = now.lyricsBox;
+    if (!data || (!data.lines?.length && !data.plain)) {
+      put(box, h('div', { class: 'lyr-empty' }, icon('lyrics'), h('div', {}, 'Текст песни не найден')));
+      return;
+    }
+    if (data.synced && data.lines && data.lines.length) {
+      const lineEls = data.lines.map((line) => h('button', {
+        class: 'lyr-line',
+        onclick: () => {
+          haptic.tap();
+          audio.currentTime = line.t;
+          if (audio.paused) audio.play().catch(() => {});
+          if (now) { now.userScrolledAt = 0; updateLyricsSync(true); }
+        },
+      }, line.text));
+      now.lineEls = lineEls;
+      put(box,
+        h('div', { class: 'lyr-pad' }),
+        ...lineEls,
+        data.source ? h('div', { class: 'lyr-src' }, `Караоке · ${data.source}`) : null,
+        h('div', { class: 'lyr-pad' }));
+      updateLyricsSync(true);
+      return;
+    }
+    put(box,
+      h('div', { class: 'lyr-plain' }, data.plain),
+      data.source ? h('div', { class: 'lyr-src' }, `Источник: ${data.source}`) : null);
+  }
+
+  async function loadLyricsForCurrent() {
+    const t = current();
+    if (!t || !now) return;
+    if (now.lyricsTrackId === t.id && now.lyricsData) {
+      renderLyricsView(now.lyricsData);
+      return;
+    }
+    now.lyricsTrackId = t.id;
+    now.lyricsData = null;
+    now.lineEls = [];
+    now.activeLineIdx = -1;
+    const key = `${t.provider || 'ym'}:${t.id}`;
+    if (lyricsCache.has(key)) {
+      renderLyricsView(lyricsCache.get(key));
+      return;
+    }
+    put(now.lyricsBox, h('div', { class: 'lyr-empty' }, spinner(), h('div', {}, 'Ищем текст…')));
+    try {
+      const qs = new URLSearchParams({
+        id: String(t.id),
+        title: t.title || '',
+        artist: t.artists || '',
+        provider: t.provider || (isYtm() ? 'ytm' : 'ym'),
+        duration: String(Math.round(t.duration || 0)),
+      });
+      const data = await api(`/api/lyrics?${qs}`);
+      lyricsCache.set(key, data);
+      if (now && now.lyricsTrackId === t.id) renderLyricsView(data);
+    } catch (_) {
+      if (now && now.lyricsTrackId === t.id) {
+        put(now.lyricsBox, h('div', { class: 'lyr-empty' }, icon('lyrics'), h('div', {}, 'Не удалось загрузить текст')));
+      }
+    }
+  }
+
+  function toggleLyrics() {
+    if (!now) return;
+    haptic.tap();
+    now.lyricsOpen = !now.lyricsOpen;
+    now.cover.hidden = now.lyricsOpen;
+    now.lyricsBox.hidden = !now.lyricsOpen;
+    now.lyricsBtn.classList.toggle('on', now.lyricsOpen);
+    if (now.lyricsOpen) {
+      now.userScrolledAt = 0;
+      loadLyricsForCurrent();
     }
   }
 
@@ -3098,16 +3334,23 @@
     const t = current();
     if (!t || !now) return;
     now.bg.style.backgroundImage = t.cover ? cssUrl(bigCover(t.cover)) : 'none';
-    now.cover.replaceWith(now.cover = coverEl(bigCover(t.cover)));
+    const nextCover = coverEl(bigCover(t.cover));
+    nextCover.hidden = now.lyricsOpen;
+    now.cover.replaceWith(now.cover = nextCover);
     now.title.textContent = t.title;
     now.sub.textContent = t.artists;
     put(now.play, icon(audio.paused ? 'play' : 'pause'));
     now.like.replaceWith(now.like = likeButton(t));
     now.shuffle.classList.toggle('on', player.shuffle);
     now.repeat.classList.toggle('on', player.repeat !== 'off');
-    now.shuffle.hidden = now.repeat.hidden = !!player.wave; // у волны свой порядок и нет конца
+    const endless = !!(player.wave || player.ytmRadio);
+    now.shuffle.hidden = now.repeat.hidden = endless; // у волны и радио свой порядок и нет конца
     now.dislike.hidden = !player.wave;
-    now.waveLabel.hidden = !player.wave;
+    now.waveLabel.hidden = !endless;
+    if (player.wave) put(now.waveLabel, icon('wave', 'sm'), 'Моя волна · настроить');
+    else if (player.ytmRadio) put(now.waveLabel, icon('radio', 'sm'), player.ytmRadio.title || 'Радио YouTube Music');
+    now.lyricsBtn.classList.toggle('on', now.lyricsOpen);
+    if (now.lyricsOpen && now.lyricsTrackId !== t.id) loadLyricsForCurrent();
     put(now.repeat, icon(player.repeat === 'one' ? 'repeatOne' : 'repeat'));
     drawProgress();
   }
@@ -3116,9 +3359,17 @@
     const t = current();
     if (!t) return;
     const seek = h('input', { type: 'range', class: 'seek', min: 0, max: Math.max(1, t.duration), step: 1, value: 0 });
+    const lyricsBox = h('div', { class: 'now-lyrics', hidden: true });
     const els = {
       bg: h('div', { class: 'now-bg' }),
       cover: coverEl(bigCover(t.cover)),
+      lyricsBox,
+      lyricsOpen: false,
+      lyricsData: null,
+      lyricsTrackId: null,
+      lineEls: [],
+      activeLineIdx: -1,
+      userScrolledAt: 0,
       title: h('h2'), sub: h('div', { class: 'sub' }),
       seek, cur: h('span'), total: h('span'),
       play: h('button', { class: 'play', 'aria-label': 'Пауза', onclick: toggle }),
@@ -3126,15 +3377,24 @@
       shuffle: h('button', { class: 'icon-btn mode', 'aria-label': 'Перемешать', onclick: toggleShuffle }, icon('shuffle')),
       repeat: h('button', { class: 'icon-btn mode', 'aria-label': 'Повтор', onclick: cycleRepeat }),
       dislike: h('button', { class: 'icon-btn mode', 'aria-label': 'Не нравится', onclick: dislikeCurrent }, icon('dislike')),
-      waveLabel: h('button', { class: 'now-wave', onclick: () => { closeSheet(); waveSheet(); } }, icon('wave', 'sm'), 'Моя волна · настроить'),
+      waveLabel: h('button', { class: 'now-wave', onclick: () => {
+        closeSheet();
+        if (player.ytmRadio) ytmMixesSheet();
+        else waveSheet();
+      } }, icon('wave', 'sm'), 'Моя волна · настроить'),
+      lyricsBtn: h('button', { class: 'icon-btn', 'aria-label': 'Текст песни', onclick: toggleLyrics }, icon('lyrics')),
       dragging: false,
     };
+    ['touchstart', 'wheel'].forEach((ev) => {
+      lyricsBox.addEventListener(ev, () => { els.userScrolledAt = Date.now(); }, { passive: true });
+    });
     seek.addEventListener('input', () => { els.dragging = true; els.cur.textContent = fmtTime(seek.value); });
     seek.addEventListener('change', () => { audio.currentTime = Number(seek.value); els.dragging = false; });
     const trackNow = () => current();
     openSheet([els.bg, h('div', { class: 'now' },
       els.waveLabel,
       els.cover,
+      els.lyricsBox,
       h('div', { class: 'now-head' }, h('div', { class: 'meta' }, els.title, els.sub), els.like),
       seek,
       h('div', { class: 'times' }, els.cur, els.total),
@@ -3146,6 +3406,7 @@
         h('button', { class: 'icon-btn', 'aria-label': 'Следующий', onclick: () => step(1) }, icon('next')),
         els.repeat),
       h('div', { class: 'now-actions' },
+        els.lyricsBtn,
         h('button', { class: 'icon-btn', 'aria-label': 'Скачать', onclick: () => downloadTrack(trackNow()) }, icon('download')),
         h('button', { class: 'icon-btn', 'aria-label': 'В чат', onclick: () => sendTrack(trackNow()) }, icon('send')),
         h('button', { class: 'icon-btn', 'aria-label': 'Ещё', onclick: () => trackMenu(trackNow(), null, null) }, icon('more'))))],

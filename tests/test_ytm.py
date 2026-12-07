@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from bot.accounts import Accounts
 from bot.config import Config
 from bot.links import parse_ytm_link
+from bot.lyrics import parse_lrc
 from bot.storage import Storage
 from bot.web.app import create_app
 from bot.ytm import YouTubeMusic, YtmUploadNotSupportedError, _write_netscape_cookies
@@ -163,6 +164,73 @@ class FakeYTMusicRaw:
         for vid in video_ids:
             self.playlist_items.setdefault(pid, []).append({"videoId": vid, "title": vid, "setVideoId": f"SET_{vid}"})
 
+    def get_home(self, limit: int = 4) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": "Быстрый старт",
+                "contents": [
+                    {"playlistId": "LM", "title": "Мне нравится", "thumbnails": []},
+                    {"playlistId": "RDAMVMdQw4w9WgXcQ", "title": "Авто-радио", "thumbnails": []},
+                    {
+                        "playlistId": "RDTMAK5uy_super",
+                        "title": "Мой супермикс",
+                        "description": "Rick Astley и другие",
+                        "thumbnails": [
+                            {"url": "https://lh3.googleusercontent.com/mix=w226-h226", "width": 226, "height": 226}
+                        ],
+                    },
+                    {
+                        "playlistId": "PL_mix_extra",
+                        "title": "Подборка дня",
+                        "thumbnails": [
+                            {"url": "https://lh3.googleusercontent.com/pl2=w226-h226", "width": 226, "height": 226}
+                        ],
+                    },
+                ],
+            }
+        ]
+
+    def get_watch_playlist(
+        self,
+        videoId: str | None = None,
+        playlistId: str | None = None,
+        radio: bool = False,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        return {
+            "playlistId": playlistId or f"RDAMVM{videoId or 'x'}",
+            "lyrics": "MPLYt_test",
+            "tracks": [
+                {
+                    "videoId": "rad_1",
+                    "title": "Radio Track One",
+                    "artists": [{"name": "Radio Artist", "id": "UC_rad"}],
+                    "length": "3:45",
+                    "thumbnail": [
+                        {"url": "https://lh3.googleusercontent.com/rad=w120-h120", "width": 120, "height": 120}
+                    ],
+                },
+                {
+                    "videoId": "rad_2",
+                    "title": "Radio Track Two",
+                    "artists": [{"name": "Radio Artist", "id": "UC_rad"}],
+                    "length": "4:05",
+                    "thumbnail": [
+                        {"url": "https://lh3.googleusercontent.com/rad2=w120-h120", "width": 120, "height": 120}
+                    ],
+                },
+            ][:limit],
+        }
+
+    def get_lyrics(self, browseId: str, timestamps: bool = False) -> dict[str, Any]:
+        if timestamps:
+            raise RuntimeError("timestamps not supported")
+        return {
+            "lyrics": "Never gonna give you up\nNever gonna let you down",
+            "source": "TestYTM",
+            "hasTimestamps": False,
+        }
+
     def remove_playlist_items(self, pid: str, videos: list[dict[str, str]]) -> None:
         self.removed.append((pid, videos))
 
@@ -306,7 +374,7 @@ async def test_ytm_accounts_login_and_oauth_unavailable(tmp_path: Path) -> None:
 # ---------- 4. Mini App API в режиме YTM ----------
 
 @pytest.mark.asyncio
-async def test_web_ytm_mode_and_endpoints(tmp_path: Path) -> None:
+async def test_web_ytm_mode_and_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = Storage(tmp_path / "bot.db")
     config = Config(bot_token=TOKEN, data_dir=tmp_path)
     bot = Bot(TOKEN)
@@ -388,6 +456,29 @@ async def test_web_ytm_mode_and_endpoints(tmp_path: Path) -> None:
         assert art_data["total"] == 8 and len(art_data["tracks"]) == 8
         assert len(art_data["albums"]) == 2
 
+        # 6b. Миксы, радио и текст песни (с заглушкой сети LRCLIB -> fallback на YTM)
+        r = await client.get("/api/ytm/mixes", headers=_headers())
+        assert r.status == 200
+        mixes = (await r.json())["mixes"]
+        assert len(mixes) == 2 and mixes[0]["id"] == "RDTMAK5uy_super"
+
+        r = await client.post(
+            "/api/ytm/radio",
+            json={"video_id": "dQw4w9WgXcQ", "exclude": ["rad_2"]},
+            headers=_headers(),
+        )
+        assert r.status == 200
+        rad = await r.json()
+        assert rad["playlist_id"] == "RDAMVMdQw4w9WgXcQ"
+        assert [t["id"] for t in rad["tracks"]] == ["rad_1"]
+        assert rad["tracks"][0]["duration"] == 225
+
+        monkeypatch.setattr("bot.lyrics._lrclib_json", lambda *_a, **_kw: asyncio_none())
+        r = await client.get("/api/lyrics?title=Never&artist=Rick&provider=ytm&id=dQw4w9WgXcQ", headers=_headers())
+        assert r.status == 200
+        lyr = await r.json()
+        assert lyr["synced"] is False and "Never gonna give you up" in lyr["plain"] and lyr["source"] == "TestYTM"
+
         # 7. Выход из YTM
         r = await client.post("/api/ytm/logout", headers=_headers())
         assert r.status == 200
@@ -396,3 +487,32 @@ async def test_web_ytm_mode_and_endpoints(tmp_path: Path) -> None:
     await bot.session.close()
     await ytm_acc.close()
     store.close()
+
+
+async def asyncio_none() -> None:
+    return None
+
+
+def test_parse_lrc_and_mixes() -> None:
+    lines = parse_lrc("[ar:Rick]\n[00:10.50]Line one\n[01:02.250][00:02]Chorus")
+    assert lines == [
+        {"t": 2.0, "text": "Chorus"},
+        {"t": 10.5, "text": "Line one"},
+        {"t": 62.25, "text": "Chorus"},
+    ]
+    assert parse_lrc("") == []
+
+
+@pytest.mark.asyncio
+async def test_ytm_mixes_radio_and_lyrics() -> None:
+    ytm = YouTubeMusic("browser", {"Cookie": "SAPISID=ok"}, ytmusic_client=FakeYTMusicRaw())
+    mixes = await ytm.home_mixes()
+    assert [m["id"] for m in mixes] == ["RDTMAK5uy_super", "PL_mix_extra"]
+
+    pl_id, tracks, lyr_id = await ytm.radio_tracks(video_id="dQw4w9WgXcQ")
+    assert pl_id == "RDAMVMdQw4w9WgXcQ" and lyr_id == "MPLYt_test"
+    assert len(tracks) == 2 and tracks[0].duration_ms == 225000
+    assert tracks[0].cover_url and "lh3.googleusercontent.com" in tracks[0].cover_url
+
+    plain = await ytm.get_plain_lyrics("dQw4w9WgXcQ")
+    assert plain is not None and plain[1] == "TestYTM"

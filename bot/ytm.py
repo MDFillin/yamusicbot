@@ -140,7 +140,7 @@ def _parse_duration_ms(item: dict[str, Any]) -> int:
     length_sec = item.get("lengthSeconds")
     if isinstance(length_sec, (int, float, str)) and str(length_sec).isdigit():
         return int(length_sec) * 1000
-    text = item.get("duration")
+    text = item.get("duration") or item.get("length")
     if isinstance(text, str):
         m = _DURATION_RE.match(text.strip())
         if m:
@@ -186,6 +186,8 @@ def _parse_track(item: dict[str, Any], *, is_upload: bool = False) -> YtmTrack |
     thumbs = item.get("thumbnails")
     if not thumbs and isinstance(item.get("thumbnail"), dict):
         thumbs = item["thumbnail"].get("thumbnails")
+    elif not thumbs and isinstance(item.get("thumbnail"), list):
+        thumbs = item["thumbnail"]
 
     available = item.get("isAvailable", True) is not False
     return YtmTrack(
@@ -444,7 +446,16 @@ class YouTubeMusic:
         if pid == "UPLOADS":
             tracks = await self.uploaded_tracks(limit=limit)
             return YtmPlaylist(id="UPLOADS", title="Загруженные треки", count=len(tracks), is_uploads=True), tracks
-        data = await self._call("get_playlist", pid, limit=limit) or {}
+        data: dict[str, Any] = {}
+        try:
+            data = await self._call("get_playlist", pid, limit=limit) or {}
+        except YtmError:
+            if not pid.startswith("RD"):
+                raise
+        if pid.startswith("RD") and not data.get("tracks"):
+            watch = await self._call("get_watch_playlist", playlistId=pid, limit=limit or 50) or {}
+            if isinstance(watch, dict) and watch.get("tracks"):
+                data = watch
         tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
         author = data.get("author")
         owner = author.get("name") if isinstance(author, dict) else (str(author) if author else None)
@@ -606,6 +617,92 @@ class YouTubeMusic:
         artists = [a for item in artists_list if (a := _parse_artist(item)) is not None]
         playlists = [p for item in playlists_list if (p := _parse_playlist(item)) is not None]
         return YtmSearchResult(tracks=tracks, albums=albums, artists=artists, playlists=playlists)
+
+    async def home_mixes(self, limit: int = 4) -> list[dict[str, Any]]:
+        """Персональные миксы и подборки с главной YouTube Music."""
+        raw = await self._call("get_home", limit=limit)
+        sections = raw if isinstance(raw, list) else []
+        seen: set[str] = set()
+        mixes: list[tuple[int, dict[str, Any]]] = []
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            sec_title = str(sec.get("title") or "").strip()
+            for item in sec.get("contents") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_pid = item.get("playlistId") or item.get("browseId")
+                if not isinstance(raw_pid, str) or not raw_pid:
+                    continue
+                pid = _clean_playlist_id(raw_pid)
+                if pid in ("LM", "UPLOADS") or pid.startswith("RDAMVM") or pid in seen:
+                    continue
+                # Альбомы (MPREb_) и каналы артистов (UC...) — не миксы
+                if not item.get("playlistId") and not pid.startswith(("RD", "PL", "OLAK")):
+                    continue
+                seen.add(pid)
+                prio = 0 if pid.startswith(("RDTMAK", "RDCLAK", "RDPN")) else 1
+                mixes.append((
+                    prio,
+                    {
+                        "id": pid,
+                        "title": str(item.get("title") or "Микс"),
+                        "subtitle": str(item.get("description") or sec_title or "Подборка YouTube Music"),
+                        "cover": _best_thumb(item.get("thumbnails")),
+                        "section": sec_title,
+                    },
+                ))
+        mixes.sort(key=lambda pair: pair[0])
+        return [item for _, item in mixes[:20]]
+
+    async def radio_tracks(
+        self,
+        *,
+        video_id: str | None = None,
+        playlist_id: str | None = None,
+        limit: int = 25,
+    ) -> tuple[str | None, list[YtmTrack], str | None]:
+        """Бесконечное радио по треку или треки микса YTM (get_watch_playlist)."""
+        kwargs: dict[str, Any] = {"limit": limit}
+        if video_id:
+            kwargs["videoId"] = video_id
+            kwargs["radio"] = True
+        elif playlist_id:
+            kwargs["playlistId"] = _clean_playlist_id(playlist_id)
+        else:
+            return None, [], None
+        data = await self._call("get_watch_playlist", **kwargs) or {}
+        if not isinstance(data, dict):
+            return None, [], None
+        tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        raw_pl = data.get("playlistId")
+        out_pl = str(raw_pl) if isinstance(raw_pl, str) and raw_pl else None
+        raw_lyr = data.get("lyrics")
+        lyrics_id = str(raw_lyr) if isinstance(raw_lyr, str) and raw_lyr else None
+        return out_pl, tracks, lyrics_id
+
+    async def get_plain_lyrics(self, video_id: str) -> tuple[str, str | None] | None:
+        """Обычный текст песни из YouTube Music (запасной вариант, когда нет LRC)."""
+        try:
+            watch = await self._call("get_watch_playlist", videoId=video_id, limit=5) or {}
+        except YtmError:
+            return None
+        if not isinstance(watch, dict):
+            return None
+        bid = watch.get("lyrics")
+        if not isinstance(bid, str) or not bid:
+            return None
+        try:
+            data = await self._call("get_lyrics", bid, timestamps=False) or {}
+        except YtmError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        text = str(data.get("lyrics") or "").strip()
+        if not text:
+            return None
+        src = data.get("source")
+        return text, str(src) if isinstance(src, str) and src else None
 
     # ---------- действия: лайки, плейлисты, UGC ----------
 

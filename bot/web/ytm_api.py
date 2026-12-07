@@ -11,6 +11,7 @@ import aiohttp
 from aiohttp import web
 
 from bot.audio import MAX_COVER_BYTES, normalize_cover, prepare_for_upload
+from bot.lyrics import fetch_lyrics
 from bot.settings import get_quality
 from bot.web.auth import MediaSigner
 from bot.ytm import (
@@ -206,6 +207,85 @@ async def api_ytm_prefetch(request: web.Request) -> web.Response:
 
     asyncio.create_task(_warm())
     return web.json_response({"ok": True})
+
+
+@routes.get("/api/ytm/mixes")
+async def api_ytm_mixes(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER, YTM
+
+    ytm = request.get(YTM)
+    if ytm is None:
+        raise web.HTTPUnauthorized(text="Сначала подключите YouTube Music")
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    cache_key = (user_id, "ytm_mixes")
+    mixes = None if request.query.get("refresh") == "1" else ctx.sources.get(cache_key)
+    if mixes is None:
+        mixes = await ytm.home_mixes(limit=4)
+        ctx.sources.set(cache_key, mixes)
+    return web.json_response({"mixes": mixes})
+
+
+@routes.post("/api/ytm/radio")
+async def api_ytm_radio(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, USER, YTM, _json_body
+
+    ytm = request.get(YTM)
+    if ytm is None:
+        raise web.HTTPUnauthorized(text="Сначала подключите YouTube Music")
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    body = await _json_body(request)
+    vid = str(body.get("video_id") or "").strip()
+    pid = str(body.get("playlist_id") or "").strip()
+    exclude = {str(x) for x in (body.get("exclude") or []) if x}
+    if not vid and not pid:
+        mixes = ctx.sources.get((user_id, "ytm_mixes"))
+        if mixes is None:
+            mixes = await ytm.home_mixes(limit=2)
+            ctx.sources.set((user_id, "ytm_mixes"), mixes)
+        pid = mixes[0]["id"] if mixes else "RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY"
+    out_pl, tracks, _ = await ytm.radio_tracks(
+        video_id=vid or None,
+        playlist_id=pid or None,
+        limit=25,
+    )
+    fresh = [t for t in tracks if t.id not in exclude]
+    return web.json_response({
+        "playlist_id": out_pl or pid,
+        "tracks": [ytm_track_json(t, ctx.signer, user_id) for t in fresh],
+    })
+
+
+@routes.get("/api/lyrics")
+async def api_lyrics(request: web.Request) -> web.Response:
+    from bot.web.app import CTX, MODE, YTM
+
+    title = (request.query.get("title") or "").strip()
+    artist = (request.query.get("artist") or "").strip()
+    provider = (request.query.get("provider") or request[MODE] or "ym").strip()
+    track_id = (request.query.get("id") or "").strip()
+    raw_dur = (request.query.get("duration") or "0").strip()
+    duration = int(raw_dur) if raw_dur.isdigit() else 0
+    if not title:
+        return web.json_response({"synced": False, "lines": [], "plain": "", "source": None})
+
+    ctx = request.app[CTX]
+    cache_key = ("lyrics", provider, track_id or f"{artist}:{title}:{duration}")
+    cached = ctx.sources.get(cache_key)
+    if cached is not None:
+        return web.json_response(cached)
+
+    ytm = request.get(YTM) if provider == "ytm" else None
+    data = await fetch_lyrics(
+        title,
+        artist,
+        duration=duration,
+        video_id=track_id or None,
+        ytm=ytm,
+    )
+    ctx.sources.set(cache_key, data)
+    return web.json_response(data)
 
 
 # ---------- делегаты для общих ручек /api/* в режиме ytm ----------
