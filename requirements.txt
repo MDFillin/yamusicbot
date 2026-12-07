@@ -7,3 +7,4 @@ python-dotenv==1.2.3
 cryptography==50.0.1
 ytmusicapi>=1.11.0
 yt-dlp[default]>=2025.12.0
+bgutil-ytdlp-pot-provider

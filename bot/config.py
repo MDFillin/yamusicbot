@@ -46,6 +46,7 @@ class Config:
     ytm_client_id: str | None = None
     ytm_client_secret: str | None = None
     ytm_proxy: str | None = None
+    ytm_pot_url: str | None = None
 
     @property
     def max_tg_download(self) -> int:
@@ -133,6 +134,7 @@ def load_config() -> Config:
         ytm_client_id=os.getenv("YTM_CLIENT_ID", "").strip() or None,
         ytm_client_secret=os.getenv("YTM_CLIENT_SECRET", "").strip() or None,
         ytm_proxy=ytm_proxy,
+        ytm_pot_url=os.getenv("YTM_POT_URL", "").strip().rstrip("/") or None,
     )
 
 

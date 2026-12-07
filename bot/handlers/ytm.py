@@ -46,6 +46,7 @@ PER_PAGE = 8
 _waiters: set[asyncio.Task] = set()
 # Короткие ключи (10 символов) для длинных playlistId/browseId YouTube (лимит callback_data = 64 байта).
 _refs: dict[str, str] = {}
+_search_cache: dict[str, tuple[str, list[YtmTrack]]] = {}
 
 
 def _ref_key(full_id: str) -> str:
@@ -472,6 +473,12 @@ async def _load_ytm_source(
     if src == "art":
         art, tracks = await ytm.artist_tracks(full_id)
         return art.name, tracks, []
+    if src == "search":
+        cached = _search_cache.get(ref)
+        if cached is not None:
+            q, tracks = cached
+            return f"Поиск: {q}", tracks, []
+        raise YtmError("Результаты поиска устарели — отправьте запрос заново")
     raise YtmError("Неизвестный источник")
 
 
@@ -742,9 +749,14 @@ async def ytm_search_or_link(message: Message, ytm: YouTubeMusic, sender: TrackS
         await message.answer(body, reply_markup=markup)
         return
 
-    res = await ytm.search(text, limit=16)
-    if not res.tracks:
+    tracks = await ytm.search_kind(text, "track", limit=24)
+    if not tracks:
         await message.answer(f"😕 По запросу «{html.escape(text)}» в YouTube Music ничего не нашлось.")
         return
-    body, markup = _render_tracks_page(f"Поиск: {text}", res.tracks, "likes", "", 0)
+    skey = hashlib.sha1(f"{message.from_user.id}:{text}".encode()).hexdigest()[:10]
+    _search_cache[skey] = (text, tracks)
+    if len(_search_cache) > 500:
+        for old in list(_search_cache)[:100]:
+            _search_cache.pop(old, None)
+    body, markup = _render_tracks_page(f"Поиск: {text}", tracks, "search", skey, 0)
     await message.answer(body, reply_markup=markup)

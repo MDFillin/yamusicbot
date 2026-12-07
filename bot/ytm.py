@@ -287,7 +287,19 @@ def _write_netscape_cookies(cookie_header: str, path: Path) -> None:
 
 def _is_auth_exception(exc: BaseException) -> bool:
     text = str(exc).lower()
-    return any(tok in text for tok in ("401", "403", "unauthorized", "unauthenticated", "sign in", "login", "cookie"))
+    return any(
+        tok in text
+        for tok in (
+            "401",
+            "403",
+            "unauthorized",
+            "unauthenticated",
+            "sign in",
+            "login_required",
+            "activeaccountheaderrenderer",
+            "cookie",
+        )
+    )
 
 
 def _is_network_exception(exc: BaseException) -> bool:
@@ -305,6 +317,7 @@ class YouTubeMusic:
         oauth_client_id: str | None = None,
         oauth_client_secret: str | None = None,
         proxy: str | None = None,
+        pot_url: str | None = None,
         max_bitrate: int = 320,
         ytmusic_client: Any | None = None,
     ) -> None:
@@ -313,10 +326,12 @@ class YouTubeMusic:
         self._oauth_client_id = oauth_client_id
         self._oauth_client_secret = oauth_client_secret
         self._proxy = proxy
+        self._pot_url = pot_url.rstrip("/") if pot_url else None
         self.max_bitrate = max_bitrate
         self._client = ytmusic_client
         self._sem = asyncio.Semaphore(YTM_MAX_CONCURRENT)
         self._stream_cache: dict[tuple[str, int], tuple[float, str, str, dict[str, str]]] = {}
+        self._pot_cache: dict[str, tuple[float, str]] = {}
         self._player_js_cache: tuple[float, str] | None = None
         self.account_name: str | None = None
 
@@ -445,6 +460,11 @@ class YouTubeMusic:
         return pl, tracks
 
     async def album_tracks(self, browse_id: str) -> tuple[YtmAlbum, list[YtmTrack]]:
+        if not browse_id.startswith("MPREb_"):
+            pl, tracks = await self.playlist_tracks(browse_id, limit=None)
+            album = YtmAlbum(id=browse_id, title=pl.title, artists=pl.owner or "", cover_url=pl.cover_url)
+            return album, tracks
+
         data = await self._call("get_album", browse_id) or {}
         cover = _best_thumb(data.get("thumbnails"))
         artists = ", ".join(
@@ -461,14 +481,24 @@ class YouTubeMusic:
             t = _parse_track(item)
             if t is None:
                 continue
+            updates: dict[str, Any] = {}
             if not t.cover_url and cover:
-                t = YtmTrack(
-                    **{**t.__dict__, "cover_url": cover, "album": t.album or album.title, "album_id": browse_id},
-                )
+                updates["cover_url"] = cover
+            if not t.album:
+                updates["album"] = album.title
+            if not t.album_id:
+                updates["album_id"] = browse_id
+            if not t.artists and artists:
+                updates["artists"] = tuple(a.strip() for a in artists.split(",") if a.strip())
+            if updates:
+                t = YtmTrack(**{**t.__dict__, **updates})
             tracks.append(t)
         return album, tracks
 
-    async def artist_tracks(self, channel_id: str) -> tuple[YtmArtist, list[YtmTrack]]:
+    async def artist_full(
+        self, channel_id: str, limit: int | None = 100,
+    ) -> tuple[YtmArtist, int, list[YtmTrack], list[YtmAlbum], str | None]:
+        """Возвращает (артист, всего_треков, треки, альбомы_и_синглы, playlist_id_всех_треков)."""
         data = await self._call("get_artist", channel_id) or {}
         artist = YtmArtist(
             id=channel_id,
@@ -476,8 +506,41 @@ class YouTubeMusic:
             cover_url=_best_thumb(data.get("thumbnails")),
         )
         songs_block = data.get("songs") or {}
-        results = songs_block.get("results") or []
-        tracks = [t for item in results if (t := _parse_track(item)) is not None]
+        songs_pl_id = songs_block.get("browseId") or None
+        tracks: list[YtmTrack] = []
+        total = 0
+
+        if isinstance(songs_pl_id, str) and songs_pl_id:
+            try:
+                pl, tracks = await self.playlist_tracks(songs_pl_id, limit=limit)
+                total = pl.count or len(tracks)
+            except YtmError as e:
+                log.debug("Не удалось загрузить полный плейлист артиста %s: %s", channel_id, e)
+                songs_pl_id = None
+
+        if not tracks:
+            results = songs_block.get("results") or []
+            tracks = [t for item in results if (t := _parse_track(item)) is not None]
+            total = len(tracks)
+
+        albums: list[YtmAlbum] = []
+        seen_alb: set[str] = set()
+        for section_key in ("albums", "singles"):
+            sec = data.get(section_key) or {}
+            for item in sec.get("results") or []:
+                alb = _parse_album(item)
+                if alb is not None and alb.id not in seen_alb:
+                    seen_alb.add(alb.id)
+                    if not alb.artists:
+                        alb = YtmAlbum(
+                            id=alb.id, title=alb.title, artists=artist.name, year=alb.year, cover_url=alb.cover_url,
+                        )
+                    albums.append(alb)
+
+        return artist, max(total, len(tracks)), tracks, albums, songs_pl_id
+
+    async def artist_tracks(self, channel_id: str, limit: int | None = 100) -> tuple[YtmArtist, list[YtmTrack]]:
+        artist, _, tracks, _, _ = await self.artist_full(channel_id, limit=limit)
         return artist, tracks
 
     async def get_track(self, video_id: str) -> YtmTrack | None:
@@ -601,6 +664,11 @@ class YouTubeMusic:
             raise YtmError(f"YouTube Music отклонил загрузку (HTTP {code})")
         return "uploaded"
 
+    async def delete_uploaded_track(self, entity_id: str) -> None:
+        if not self.can_upload:
+            raise YtmUploadNotSupportedError(YTM_UPLOAD_BROWSER_ONLY)
+        await self._call("delete_upload_entity", entity_id)
+
     # ---------- стриминг и скачивание через yt-dlp ----------
 
     def _ytdlp_opts(
@@ -620,8 +688,13 @@ class YouTubeMusic:
             "socket_timeout": 15,
             "retries": 1,
         }
+        extractor_args: dict[str, Any] = {}
         if player_client:
-            opts["extractor_args"] = {"youtube": {"player_client": player_client}}
+            extractor_args["youtube"] = {"player_client": player_client}
+        if self._pot_url:
+            extractor_args["youtubepot-bgutilhttp"] = {"base_url": [self._pot_url]}
+        if extractor_args:
+            opts["extractor_args"] = extractor_args
         if outtmpl:
             opts["outtmpl"] = outtmpl
         if self._proxy:
@@ -629,6 +702,29 @@ class YouTubeMusic:
         if cookie_file is not None:
             opts["cookiefile"] = str(cookie_file)
         return opts
+
+    def _fetch_pot_sync(self, content_binding: str | None = None) -> str | None:
+        if not self._pot_url:
+            return None
+        cache_key = content_binding or "__default__"
+        now = time.monotonic()
+        cached = self._pot_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+        payload: dict[str, Any] = {}
+        if content_binding:
+            payload["content_binding"] = content_binding
+        try:
+            resp = requests.post(f"{self._pot_url}/get_pot", json=payload, timeout=15)
+            if resp.status_code < 400:
+                data = resp.json()
+                token = data.get("poToken")
+                if isinstance(token, str) and token:
+                    self._pot_cache[cache_key] = (now + 1800, token)
+                    return token
+        except Exception as e:
+            log.debug("POT provider %s error: %s", self._pot_url, e)
+        return None
 
     def _get_player_js_url(self, client: Any) -> str | None:
         now = time.monotonic()
@@ -696,8 +792,12 @@ class YouTubeMusic:
                         results = getattr(out, "results", None)
                         if isinstance(results, dict) and n_val in results and results[n_val]:
                             qs["n"] = [str(results[n_val])]
-                            direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
                             break
+
+        pot = self._fetch_pot_sync(video_id) or self._fetch_pot_sync()
+        if pot:
+            qs["pot"] = [pot]
+        direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
 
         ua = (getattr(client, "headers", None) or {}).get("user-agent") or "Mozilla/5.0"
         hdrs = {

@@ -1,7 +1,17 @@
 services:
+  pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
   bot:
     build: .
     env_file: .env
+    environment:
+      YTM_POT_URL: ${YTM_POT_URL:-http://pot-provider:4416}
     volumes:
       - ./data:/data
     ports:

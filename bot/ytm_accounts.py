@@ -180,6 +180,7 @@ class YtmAccounts:
         client_id: str | None = None,
         client_secret: str | None = None,
         proxy: str | None = None,
+        pot_url: str | None = None,
         max_bitrate: int = 320,
         factory: Callable[[str, dict[str, Any]], YouTubeMusic] | None = None,
     ) -> None:
@@ -187,6 +188,7 @@ class YtmAccounts:
         self._client_id = client_id
         self._client_secret = client_secret
         self._proxy = proxy
+        self._pot_url = pot_url
         self._max_bitrate = max_bitrate
         self._factory = factory or (
             lambda auth_type, creds: YouTubeMusic(
@@ -195,6 +197,7 @@ class YtmAccounts:
                 oauth_client_id=client_id,
                 oauth_client_secret=client_secret,
                 proxy=proxy,
+                pot_url=pot_url,
                 max_bitrate=max_bitrate,
             )
         )

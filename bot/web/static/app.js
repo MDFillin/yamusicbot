@@ -1214,7 +1214,7 @@
     openSheet([
       h('div', { class: 'sheet-title' }, 'Добавить в плейлист'),
       h('div', { class: 'card list' }, newPlaylistRow(add),
-        state.playlists.map((p) => playlistRow(p, () => { closeSheet(); add(p); }))),
+        state.playlists.filter((p) => !p.is_uploads).map((p) => playlistRow(p, () => { closeSheet(); add(p); }))),
     ]);
   }
 
@@ -1239,8 +1239,23 @@
         menuRow('plus', 'Добавить в плейлист', () => addToPlaylistSheet(t)),
         t.album_id && menuRow('disc', 'Открыть альбом', () => push(sourceView('alb', t.album_id))),
         t.artist_id && menuRow('user', 'Открыть исполнителя', () => push(sourceView('art', t.artist_id))),
-        ctx && ctx.ownKind != null && menuRow('trash', 'Удалить из плейлиста', () => removeFromPlaylist(t, ctx, row), 'danger')),
+        ctx && ctx.ownKind != null && menuRow('trash', 'Удалить из плейлиста', () => removeFromPlaylist(t, ctx, row), 'danger'),
+        isYtm() && t.is_upload && t.entity_id && menuRow('trash', 'Удалить из загрузок', () => deleteUpload(t, ctx, row), 'danger')),
     ]);
+  }
+
+  async function deleteUpload(t, ctx, row) {
+    if (!(await confirmAsk(`Удалить загруженный трек «${t.title}» из YouTube Music?`))) return;
+    try {
+      await api(`/api/ytm/uploads/${encodeURIComponent(t.entity_id)}`, { method: 'DELETE' });
+      const i = ctx.tracks.indexOf(t);
+      if (i >= 0) ctx.tracks.splice(i, 1);
+      row.remove();
+      if (ctx.onRemoved) ctx.onRemoved();
+      const up = state.playlists.find((x) => x.is_uploads);
+      if (up) up.count = Math.max(0, up.count - 1);
+      toast('Трек удалён из загрузок');
+    } catch (e) { fail(e); }
   }
 
   async function removeFromPlaylist(t, ctx, row) {
@@ -1961,8 +1976,9 @@
         h('div', { class: 'sk sk-line', style: 'width:50%;height:20px;margin-top:18px' }),
         h('div', { class: 'sk sk-line short', style: 'margin-top:8px' }));
       const list = h('div', { class: 'card list' }, skRows(6));
+      const albumsBox = h('div');
       const sentinel = h('div');
-      root.append(hero, list, sentinel);
+      root.append(hero, list, sentinel, albumsBox);
 
       const tracks = [];
       const ctx = { tracks, ownKind: null, onRemoved: () => { info.total -= 1; drawHero(); } };
@@ -2001,6 +2017,14 @@
             ctx.ownKind = data.own_kind;
             drawHero();
             put(list);
+            if (data.albums && data.albums.length) {
+              put(albumsBox,
+                h('div', { class: 'section-head' }, h('h2', {}, 'Альбомы и синглы')),
+                h('div', { class: 'grid' }, data.albums.map((a) => h('button', { class: 'tile', onclick: () => push(sourceView('alb', a.id)) },
+                  h('div', { class: 'tile-cover' }, coverEl(bigCover(a.cover), '', 'disc')),
+                  h('div', { class: 'tile-title' }, a.title),
+                  h('div', { class: 'tile-sub' }, a.year ? String(a.year) : (a.artists || 'Альбом'))))));
+            }
           }
           for (const t of data.tracks) {
             tracks.push(t);
@@ -2023,6 +2047,7 @@
         tracks.length = 0;
         info = null;
         done = false;
+        put(albumsBox);
         if (!list.isConnected) { const empty = root.querySelector('.empty'); if (empty) empty.replaceWith(list); }
         put(list, skRows(6));
         more();

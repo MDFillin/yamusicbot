@@ -83,6 +83,7 @@ def build_dependencies(config: Config, bot: Bot, accounts: Accounts, store: Stor
         client_id=config.ytm_client_id,
         client_secret=config.ytm_client_secret,
         proxy=config.ytm_proxy,
+        pot_url=config.ytm_pot_url,
         max_bitrate=config.max_bitrate,
     )
     return {
@@ -253,6 +254,7 @@ async def main() -> None:
         client_id=config.ytm_client_id,
         client_secret=config.ytm_client_secret,
         proxy=config.ytm_proxy,
+        pot_url=config.ytm_pot_url,
         max_bitrate=config.max_bitrate,
     )
     if imported := accounts.import_legacy_token(config.legacy_ym_token, config.legacy_users):

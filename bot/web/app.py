@@ -1218,6 +1218,7 @@ def create_app(config: Config, bot: Bot, accounts: Accounts, store: Storage, sen
         client_id=config.ytm_client_id,
         client_secret=config.ytm_client_secret,
         proxy=config.ytm_proxy,
+        pot_url=config.ytm_pot_url,
         max_bitrate=config.max_bitrate,
     )
     app[CTX] = WebContext(config, bot, accounts, store, sender, MediaSigner(config.bot_token), StaticFiles(STATIC_DIR),

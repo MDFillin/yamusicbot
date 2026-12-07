@@ -71,11 +71,21 @@ class FakeYTMusicRaw:
                     "artists": [{"name": "Artist One", "id": "UC_a1"}],
                     "duration": "3:15",
                 }
-            ]
+            ],
+            "OLAK5uy_daft": [
+                {
+                    "videoId": f"daft_{i:02d}",
+                    "title": f"Daft Track {i}",
+                    "artists": [{"name": "Daft Punk", "id": "UC_daft"}],
+                    "duration": "3:00",
+                }
+                for i in range(8)
+            ],
         }
         self.uploads: list[dict[str, Any]] = []
         self.rated: list[tuple[str, str]] = []
         self.removed: list[tuple[str, list[dict[str, str]]]] = []
+        self.deleted_uploads: list[str] = []
 
     def get_account_info(self) -> dict[str, Any]:
         return {"accountName": "Andrey YT"}
@@ -90,11 +100,29 @@ class FakeYTMusicRaw:
     def get_library_upload_songs(self, limit: int = 500) -> list[dict[str, Any]]:
         return list(self.uploads[:limit])
 
-    def get_playlist(self, pid: str, limit: int = 500) -> dict[str, Any]:
+    def get_playlist(self, pid: str, limit: int | None = 500) -> dict[str, Any]:
+        items = self.playlist_items.get(pid, [])
+        sliced = items if limit is None else items[:limit]
         return {
             "title": "Мой YTM",
-            "trackCount": len(self.playlist_items.get(pid, [])),
-            "tracks": list(self.playlist_items.get(pid, [])[:limit]),
+            "trackCount": len(items),
+            "tracks": list(sliced),
+        }
+
+    def get_artist(self, channel_id: str) -> dict[str, Any]:
+        return {
+            "name": "Daft Punk",
+            "thumbnails": [{"url": "https://lh3.googleusercontent.com/daft=w226-h226", "width": 226, "height": 226}],
+            "songs": {
+                "browseId": "VLOLAK5uy_daft",
+                "results": self.playlist_items["OLAK5uy_daft"][:5],
+            },
+            "albums": {
+                "results": [{"browseId": "MPREb_ram", "title": "Random Access Memories", "year": "2013"}],
+            },
+            "singles": {
+                "results": [{"browseId": "MPREb_getlucky", "title": "Get Lucky", "year": "2013"}],
+            },
         }
 
     def get_song(self, video_id: str) -> dict[str, Any]:
@@ -142,6 +170,10 @@ class FakeYTMusicRaw:
         assert Path(filepath).exists()
         self.uploads.append({"videoId": "UP_1", "title": Path(filepath).stem, "entityId": "ENT_1"})
         return "STATUS_SUCCEEDED"
+
+    def delete_upload_entity(self, entity_id: str) -> None:
+        self.deleted_uploads.append(entity_id)
+        self.uploads = [u for u in self.uploads if u.get("entityId") != entity_id]
 
 
 # ---------- 1. Storage & Mode ----------
@@ -235,6 +267,14 @@ async def test_ytm_client_operations() -> None:
     assert pl.title == "New List"
     await ytm.add_to_playlist(pl.id, ["dQw4w9WgXcQ"])
     assert await ytm.upload_song(FAKE_MP3, "test.mp3") == "uploaded"
+    await ytm.delete_uploaded_track("ENT_1")
+    assert raw.deleted_uploads == ["ENT_1"]
+
+    art, total, art_tracks, art_albums, songs_pl = await ytm.artist_full("UC_daft")
+    assert art.name == "Daft Punk"
+    assert total == 8 and len(art_tracks) == 8
+    assert songs_pl == "VLOLAK5uy_daft"
+    assert [a.id for a in art_albums] == ["MPREb_ram", "MPREb_getlucky"]
 
     # OAuth-аккаунт не может загружать свои треки
     oauth_ytm = YouTubeMusic("oauth", {"access_token": "tok"}, ytmusic_client=raw)
@@ -331,12 +371,22 @@ async def test_web_ytm_mode_and_endpoints(tmp_path: Path) -> None:
         assert r.status == 200
         assert raw.removed[-1][0] == "PL_test_1"
 
-        # 6. Загрузка UGC в YTM
+        # 6. Загрузка и удаление UGC в YTM + полная страница артиста
         form = FormData()
         form.add_field("file", FAKE_MP3, filename="song.mp3", content_type="audio/mpeg")
         r = await client.post("/api/upload", data=form, headers=_headers())
         assert r.status == 200
         assert (await r.json())["provider"] == "ytm"
+
+        r = await client.delete("/api/ytm/uploads/ENT_1", headers=_headers())
+        assert r.status == 200
+        assert "ENT_1" in raw.deleted_uploads
+
+        r = await client.get("/api/source/art?ref=UC_daft", headers=_headers())
+        assert r.status == 200
+        art_data = await r.json()
+        assert art_data["total"] == 8 and len(art_data["tracks"]) == 8
+        assert len(art_data["albums"]) == 2
 
         # 7. Выход из YTM
         r = await client.post("/api/ytm/logout", headers=_headers())
