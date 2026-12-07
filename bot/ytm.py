@@ -635,7 +635,8 @@ class YouTubeMusic:
         if self._player_js_cache and self._player_js_cache[0] > now:
             return self._player_js_cache[1]
         ua = (getattr(client, "headers", None) or {}).get("user-agent") or "Mozilla/5.0"
-        resp = client._session.get("https://music.youtube.com/", headers={"User-Agent": ua}, timeout=10)
+        proxies = {"http": self._proxy, "https": self._proxy} if self._proxy else None
+        resp = requests.get("https://music.youtube.com/", headers={"User-Agent": ua}, proxies=proxies, timeout=10)
         m = re.search(r'"jsUrl"\s*:\s*"([^"]+base\.js)"', resp.text) or re.search(
             r'(/s/player/[a-zA-Z0-9_-]+/[^"\\]+base\.js)', resp.text,
         )
