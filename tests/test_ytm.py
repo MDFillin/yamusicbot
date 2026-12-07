@@ -80,8 +80,9 @@ class FakeYTMusicRaw:
     def get_account_info(self) -> dict[str, Any]:
         return {"accountName": "Andrey YT"}
 
-    def get_liked_songs(self, limit: int = 500) -> dict[str, Any]:
-        return {"tracks": list(self.liked[:limit])}
+    def get_liked_songs(self, limit: int | None = 500) -> dict[str, Any]:
+        tracks = self.liked if limit is None else self.liked[:limit]
+        return {"trackCount": 4552, "tracks": list(tracks)}
 
     def get_library_playlists(self, limit: int = 100) -> list[dict[str, Any]]:
         return list(self.playlists_data[:limit])
@@ -307,6 +308,7 @@ async def test_web_ytm_mode_and_endpoints(tmp_path: Path) -> None:
         assert r.status == 200
         lib = await r.json()
         assert "dQw4w9WgXcQ" in lib["liked_ids"]
+        assert lib["liked_total"] == 4552
         assert any(p["kind"] == "PL_test_1" for p in lib["playlists"])
 
         r = await client.get("/api/source/pl?ref=PL_test_1", headers=_headers())

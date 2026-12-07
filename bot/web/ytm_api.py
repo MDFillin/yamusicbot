@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
 
 YTM_SOURCES = {"likes", "uploads", "pl", "alb", "art"}
+# Фоновые задачи полной догрузки длинных плейлистов/лайков (чтобы первый экран открывался мгновенно).
+_full_loads: dict[tuple[Any, ...], asyncio.Task] = {}
 
 
 # ---------- сериализация (совместима с форматом app.js и задел под перенос YM <-> YTM) ----------
@@ -162,7 +164,67 @@ async def api_ytm_logout(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+@routes.post("/api/ytm/prefetch")
+async def api_ytm_prefetch(request: web.Request) -> web.Response:
+    """Тихо прогревает stream URL следующего трека, чтобы переключение было мгновенным."""
+    from bot.web.app import CTX, USER, YTM, _json_body
+
+    ytm = request.get(YTM)
+    if ytm is None:
+        return web.json_response({"ok": False})
+    body = await _json_body(request)
+    track_id = str(body.get("track_id") or "").strip()
+    if not track_id or len(track_id) > 32:
+        return web.json_response({"ok": False})
+    ctx = request.app[CTX]
+    quality = get_quality(ctx.store, ctx.config, request[USER].id, "stream")
+
+    async def _warm() -> None:
+        try:
+            await ytm.get_stream_url(track_id, quality)
+        except Exception:
+            pass
+
+    asyncio.create_task(_warm())
+    return web.json_response({"ok": True})
+
+
 # ---------- делегаты для общих ручек /api/* в режиме ytm ----------
+
+def _schedule_full_load(
+    ctx: Any,
+    cache_key: tuple[Any, ...],
+    ytm: YouTubeMusic,
+    src: str,
+    ref: str,
+    user_id: int,
+) -> asyncio.Task | None:
+    existing = _full_loads.get(cache_key)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def _run() -> None:
+        try:
+            if src == "likes":
+                total, tracks = await ytm.liked_tracks_info(limit=None)
+                ctx.sources.set(cache_key, ("Мне нравится", None, None, None, total, tracks, True))
+                lib = ctx.sources.get((user_id, "ytm_lib"))
+                if isinstance(lib, dict):
+                    lib["liked_ids"] = sorted({t.id for t in tracks})
+                    lib["liked_total"] = total
+            elif src == "pl":
+                pl, tracks = await ytm.playlist_tracks(ref, limit=None)
+                total = pl.count or len(tracks)
+                ctx.sources.set(cache_key, (pl.title, None, pl.cover_url, pl.id, total, tracks, True))
+        except Exception as e:
+            log.debug("Фоновая догрузка YTM %s/%s не удалась: %s", src, ref, e)
+        finally:
+            _full_loads.pop(cache_key, None)
+
+    task = asyncio.create_task(_run())
+    _full_loads[cache_key] = task
+    return task
+
 
 async def handle_ytm_library(request: web.Request, ytm: YouTubeMusic) -> web.Response:
     from bot.web.app import CTX, USER
@@ -174,25 +236,32 @@ async def handle_ytm_library(request: web.Request, ytm: YouTubeMusic) -> web.Res
     if cached is not None:
         return web.json_response(cached)
 
-    tasks: list[Any] = [ytm.playlists(limit=100), ytm.liked_tracks(limit=200)]
+    tasks: list[Any] = [ytm.playlists(limit=100), ytm.liked_tracks_info(limit=50)]
     if ytm.can_upload:
-        tasks.append(ytm.uploaded_tracks(limit=200))
+        tasks.append(ytm.uploaded_tracks(limit=500))
     results = await asyncio.gather(*tasks)
     playlists = results[0]
-    liked = results[1]
+    liked_total, liked = results[1]
     uploads = results[2] if len(results) > 2 else []
 
     # Прогреваем кэш источников, чтобы открытие «Мне нравится» и «Загрузок» было мгновенным
-    ctx.sources.set((user_id, "ytm_src", "likes", ""), ("Мне нравится", None, None, None, liked))
+    likes_key = (user_id, "ytm_src", "likes", "")
+    is_complete = len(liked) >= liked_total
+    ctx.sources.set(likes_key, ("Мне нравится", None, None, None, liked_total, liked, is_complete))
     if ytm.can_upload:
-        ctx.sources.set((user_id, "ytm_src", "uploads", ""), ("Загруженные треки", None, None, None, uploads))
+        up_entry = ("Загруженные треки", None, None, None, len(uploads), uploads, True)
+        ctx.sources.set((user_id, "ytm_src", "uploads", ""), up_entry)
 
     items = [ytm_playlist_json(p) for p in playlists]
     if ytm.can_upload:
         items.insert(0, ytm_playlist_json(
             YtmPlaylist(id="UPLOADS", title="Загруженные треки", count=len(uploads), is_uploads=True)
         ))
-    payload = {"liked_ids": sorted({t.id for t in liked}), "playlists": items}
+    payload = {
+        "liked_ids": sorted({t.id for t in liked}),
+        "liked_total": liked_total,
+        "playlists": items,
+    }
     ctx.sources.set(cache_key, payload)
     return web.json_response(payload)
 
@@ -210,28 +279,46 @@ async def handle_ytm_source(request: web.Request, ytm: YouTubeMusic) -> web.Resp
     limit = min(max(int(request.query.get("limit", 50)), 1), PAGE_LIMIT)
 
     is_up = src == "pl" and ref == "UPLOADS"
-    cache_key = (user_id, "ytm_src", "uploads" if is_up else src, "" if is_up else ref)
+    norm_src = "uploads" if is_up else src
+    norm_ref = "" if is_up else ref
+    cache_key = (user_id, "ytm_src", norm_src, norm_ref)
     cached = ctx.sources.get(cache_key)
     if cached is not None:
-        title, subtitle, cover, own_kind, tracks = cached
+        title, subtitle, cover, own_kind, total, tracks, complete = cached
     else:
-        title, subtitle, cover, own_kind = "", None, None, None
-        if src == "likes":
+        title, subtitle, cover, own_kind, complete = "", None, None, None, True
+        if norm_src == "likes":
             title = "Мне нравится"
-            tracks = await ytm.liked_tracks(limit=250)
-        elif src == "uploads" or (src == "pl" and ref == "UPLOADS"):
+            total, tracks = await ytm.liked_tracks_info(limit=100)
+            complete = len(tracks) >= total
+        elif norm_src == "uploads":
             title = "Загруженные треки"
-            tracks = await ytm.uploaded_tracks(limit=250)
-        elif src == "pl":
-            pl, tracks = await ytm.playlist_tracks(ref, limit=250)
+            tracks = await ytm.uploaded_tracks(limit=None)
+            total = len(tracks)
+        elif norm_src == "pl":
+            pl, tracks = await ytm.playlist_tracks(norm_ref, limit=100)
             title, cover, own_kind = pl.title, pl.cover_url, pl.id
-        elif src == "alb":
-            alb, tracks = await ytm.album_tracks(ref)
+            total = pl.count or len(tracks)
+            complete = len(tracks) >= total
+        elif norm_src == "alb":
+            alb, tracks = await ytm.album_tracks(norm_ref)
             title, subtitle, cover = alb.title, alb.artists or None, alb.cover_url
+            total = len(tracks)
         else:  # art
-            art, tracks = await ytm.artist_tracks(ref)
+            art, tracks = await ytm.artist_tracks(norm_ref)
             title, cover = art.name, art.cover_url
-        ctx.sources.set(cache_key, (title, subtitle, cover, own_kind, tracks))
+            total = len(tracks)
+        ctx.sources.set(cache_key, (title, subtitle, cover, own_kind, total, tracks, complete))
+
+    # Если плейлист/лайки больше первого батча — догружаем целиком в фоне;
+    # если юзер уже доскроллил за границу первого батча — дожидаемся полной догрузки.
+    if not complete and norm_src in ("likes", "pl"):
+        task = _schedule_full_load(ctx, cache_key, ytm, norm_src, norm_ref, user_id)
+        if offset + limit > len(tracks) and task is not None:
+            await task
+            refreshed = ctx.sources.get(cache_key)
+            if refreshed is not None:
+                title, subtitle, cover, own_kind, total, tracks, complete = refreshed
 
     page = tracks[offset : offset + limit]
     return web.json_response({
@@ -241,7 +328,7 @@ async def handle_ytm_source(request: web.Request, ytm: YouTubeMusic) -> web.Resp
         "title": title,
         "subtitle": subtitle,
         "cover": cover,
-        "total": len(tracks),
+        "total": total,
         "own_kind": own_kind,
         "offset": offset,
         "tracks": [ytm_track_json(t, ctx.signer, user_id, offset + i) for i, t in enumerate(page)],

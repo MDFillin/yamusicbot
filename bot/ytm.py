@@ -90,7 +90,7 @@ class YtmTrack:
 class YtmPlaylist:
     id: str
     title: str
-    count: int = 0
+    count: int | None = None
     cover_url: str | None = None
     owner: str | None = None
     is_uploads: bool = False
@@ -210,13 +210,15 @@ def _parse_playlist(item: dict[str, Any]) -> YtmPlaylist | None:
     if not pid or not isinstance(pid, str):
         return None
     pid = _clean_playlist_id(pid)
-    raw_count = item.get("count") or item.get("itemCount") or 0
-    count = 0
+    raw_count = item.get("count")
+    if raw_count is None:
+        raw_count = item.get("itemCount")
+    count: int | None = None
     if isinstance(raw_count, int):
         count = raw_count
     elif isinstance(raw_count, str):
         digits = re.sub(r"\D", "", raw_count)
-        count = int(digits) if digits else 0
+        count = int(digits) if digits else None
 
     owner = None
     author = item.get("author")
@@ -384,12 +386,19 @@ class YouTubeMusic:
 
     # ---------- библиотека, поиск, плейлисты ----------
 
-    async def liked_tracks(self, limit: int = 200) -> list[YtmTrack]:
-        data = await self._call("get_liked_songs", limit=limit)
-        items = (data or {}).get("tracks") or []
-        return [t for item in items if (t := _parse_track(item)) is not None]
+    async def liked_tracks_info(self, limit: int | None = 100) -> tuple[int, list[YtmTrack]]:
+        """Возвращает (настоящее общее число лайков из trackCount, загруженные треки)."""
+        data = await self._call("get_liked_songs", limit=limit) or {}
+        tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        raw_total = data.get("trackCount")
+        total = int(raw_total) if isinstance(raw_total, int) and raw_total > 0 else len(tracks)
+        return max(total, len(tracks)), tracks
 
-    async def liked_ids(self, limit: int = 200) -> set[str]:
+    async def liked_tracks(self, limit: int | None = 200) -> list[YtmTrack]:
+        _, tracks = await self.liked_tracks_info(limit=limit)
+        return tracks
+
+    async def liked_ids(self, limit: int | None = 200) -> set[str]:
         return {t.id for t in await self.liked_tracks(limit=limit)}
 
     async def playlists(self, limit: int = 100) -> list[YtmPlaylist]:
@@ -401,7 +410,7 @@ class YouTubeMusic:
                 result.append(pl)
         return result
 
-    async def uploaded_tracks(self, limit: int = 500) -> list[YtmTrack]:
+    async def uploaded_tracks(self, limit: int | None = 500) -> list[YtmTrack]:
         if not self.can_upload:
             return []
         try:
@@ -411,11 +420,11 @@ class YouTubeMusic:
             return []
         return [t for item in items if (t := _parse_track(item, is_upload=True)) is not None]
 
-    async def playlist_tracks(self, playlist_id: str, limit: int = 500) -> tuple[YtmPlaylist, list[YtmTrack]]:
+    async def playlist_tracks(self, playlist_id: str, limit: int | None = 500) -> tuple[YtmPlaylist, list[YtmTrack]]:
         pid = _clean_playlist_id(playlist_id)
         if pid == "LM":
-            tracks = await self.liked_tracks(limit=limit)
-            return YtmPlaylist(id="LM", title="Мне нравится", count=len(tracks)), tracks
+            total, tracks = await self.liked_tracks_info(limit=limit)
+            return YtmPlaylist(id="LM", title="Мне нравится", count=total), tracks
         if pid == "UPLOADS":
             tracks = await self.uploaded_tracks(limit=limit)
             return YtmPlaylist(id="UPLOADS", title="Загруженные треки", count=len(tracks), is_uploads=True), tracks
@@ -423,10 +432,12 @@ class YouTubeMusic:
         tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
         author = data.get("author")
         owner = author.get("name") if isinstance(author, dict) else (str(author) if author else None)
+        raw_total = data.get("trackCount")
+        total = int(raw_total) if isinstance(raw_total, int) and raw_total > 0 else len(tracks)
         pl = YtmPlaylist(
             id=pid,
             title=str(data.get("title") or "Плейлист"),
-            count=int(data.get("trackCount") or len(tracks)),
+            count=max(total, len(tracks)),
             cover_url=_best_thumb(data.get("thumbnails")),
             owner=owner,
         )

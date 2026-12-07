@@ -325,6 +325,7 @@
     const data = await api('/api/library');
     state.playlists = data.playlists;
     state.liked = new Set(data.liked_ids);
+    state.likedTotal = data.liked_total != null ? data.liked_total : state.liked.size;
     state.libraryLoaded = true;
     state.libraryAt = Date.now();
   }
@@ -611,7 +612,7 @@
         h('div', { class: 'meta' }, h('div', { class: 'title' }, 'Админ-панель'), h('div', { class: 'sub' }, 'Пользователи, статистика, рассылка, режимы')),
         icon('chevron', 'sm')))) : null;
 
-    root.append(
+    put(root,
       h('div', { class: 'lib-head' }, h('div', {}, h('div', { class: 'hello' }, 'Медиатека'), h('h1', { class: 'page-title' }, 'Настройки'))),
       adminBox, account, ytm ? null : tokenBox, look, quality, misc);
   }
@@ -632,24 +633,31 @@
   // ---------- режим работы (Яндекс Музыка / YouTube Music) ----------
   const isYtm = () => !!(state.me && state.me.mode === 'ytm');
 
-  async function switchMode(target) {
+  async function switchMode(target, el) {
     if (!state.me || state.me.mode === target) return;
     haptic.tap();
+    if (el) el.classList.toggle('is-ytm', target === 'ytm');
     try {
       await api('/api/mode', { method: 'PUT', body: { mode: target } });
       stopPlayer();
       state.playlists = [];
       state.liked = new Set();
+      state.likedTotal = null;
       state.libraryLoaded = false;
       await enterApp();
-    } catch (e) { fail(e); }
+    } catch (e) {
+      if (el) el.classList.toggle('is-ytm', isYtm());
+      fail(e);
+    }
   }
 
   function modeSwitcher() {
     const ytm = isYtm();
-    return h('div', { class: 'mode-switch', role: 'tablist', 'aria-label': 'Сервис музыки' },
-      h('button', { class: ytm ? '' : 'on', onclick: () => switchMode('ym') }, 'Яндекс Музыка'),
-      h('button', { class: ytm ? 'on' : '', onclick: () => switchMode('ytm') }, 'YouTube Music'));
+    const wrap = h('div', { class: `mode-switch${ytm ? ' is-ytm' : ''}`, role: 'tablist', 'aria-label': 'Сервис музыки' });
+    put(wrap,
+      h('button', { class: ytm ? '' : 'on', onclick: () => switchMode('ym', wrap) }, 'Яндекс Музыка'),
+      h('button', { class: ytm ? 'on' : '', onclick: () => switchMode('ytm', wrap) }, 'YouTube Music'));
+    return wrap;
   }
 
   // ---------- админ-панель (только для ADMIN_IDS; сервер проверяет это сам, здесь — лишь интерфейс) ----------
@@ -1147,6 +1155,7 @@
   async function toggleLike(t) {
     const was = isLiked(t.id);
     if (was) state.liked.delete(t.id); else state.liked.add(t.id);
+    if (state.likedTotal != null) state.likedTotal = Math.max(0, state.likedTotal + (was ? -1 : 1));
     refreshLikes(t.id);
     haptic.tap();
     try {
@@ -1154,6 +1163,7 @@
       toast(was ? 'Убрано из «Мне нравится»' : 'Добавлено в «Мне нравится»');
     } catch (e) {
       if (was) state.liked.add(t.id); else state.liked.delete(t.id);
+      if (state.likedTotal != null) state.likedTotal = Math.max(0, state.likedTotal + (was ? 1 : -1));
       refreshLikes(t.id);
       fail(e);
     }
@@ -1312,7 +1322,7 @@
       h('div', { class: 'meta' }, h('div', { class: 'title' }, 'Общие плейлисты'),
         h('div', { class: 'sub' }, 'Один плейлист на двоих: каждый добавляет у себя в Яндекс Музыке')), icon('chevron', 'sm'));
 
-    root.append(
+    put(root,
       h('div', { class: 'lib-head' },
         h('div', {}, h('div', { class: 'hello' }, name ? `Привет, ${name} 👋` : 'Привет 👋'), h('h1', { class: 'page-title' }, 'Медиатека')),
         h('div', { class: 'head-btns' }, shield, gear)),
@@ -1323,16 +1333,17 @@
       grid);
 
     function tile(p) {
-      const pinned = p.kind === state.me.upload_target;
+      const pinned = !ytm && p.kind === state.me.upload_target;
+      const subText = p.count == null ? (p.owner || 'Подборка') : tracksWord(p.count);
       return h('button', { class: 'tile', onclick: () => push(sourceView('pl', p.ref)) },
         h('div', { class: 'tile-cover' }, coverEl(bigCover(p.cover), '', 'list'),
           pinned ? h('span', { class: 'tile-pin', title: 'Сюда загружаются файлы из чата' }, icon('pin', 'sm')) : null),
         h('div', { class: 'tile-title' }, p.title),
-        h('div', { class: 'tile-sub' }, tracksWord(p.count)));
+        h('div', { class: 'tile-sub' }, subText));
     }
 
     const draw = () => {
-      likesSub.textContent = tracksWord(state.liked.size);
+      likesSub.textContent = tracksWord(state.likedTotal != null ? state.likedTotal : state.liked.size);
       put(grid,
         h('button', { class: 'tile', onclick: () => createPlaylistSheet() },
           h('div', { class: 'tile-cover new' }, icon('plus')), h('div', { class: 'tile-title' }, 'Новый плейлист'),
@@ -1962,7 +1973,8 @@
       function drawHero() {
         const shape = src === 'art' ? 'round' : '';
         const fallback = { likes: 'heartFill', art: 'user', alb: 'disc' }[src] || 'list';
-        const sub = [info.subtitle, tracksWord(src === 'likes' ? state.liked.size : info.total)].filter(Boolean).join(' · ');
+        const likedCount = info.total || (state.likedTotal != null ? state.likedTotal : state.liked.size);
+        const sub = [info.subtitle, tracksWord(src === 'likes' ? likedCount : info.total)].filter(Boolean).join(' · ');
         const play = h('button', { class: 'btn', onclick: () => playQueue(tracks, 0) }, icon('play', 'sm'), 'Слушать');
         const mix = h('button', { class: 'btn secondary', onclick: () => playQueue(tracks, 0, true) }, icon('shuffle', 'sm'), 'Перемешать');
         const more = h('button', { class: 'btn secondary round', 'aria-label': 'Ещё', onclick: sourceMenu }, icon('more'));
@@ -2950,6 +2962,15 @@
       waveFeedback('trackStarted', t);
       if (player.index >= player.queue.length - 2) waveMore();
     }
+    // Тихо прогреваем stream URL следующего трека YTM, чтобы переключение было мгновенным
+    if (t.provider === 'ytm') {
+      const next = player.queue[player.index + 1];
+      if (next && next.provider === 'ytm' && next.available) {
+        setTimeout(() => {
+          if (current() === t) api('/api/ytm/prefetch', { method: 'POST', body: { track_id: next.id } }).catch(() => {});
+        }, 1200);
+      }
+    }
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: t.title, artist: t.artists, album: t.album || '',
@@ -3118,6 +3139,9 @@
   audio.addEventListener('timeupdate', heardTick);
   audio.addEventListener('seeking', () => { heard.last = null; });
   audio.addEventListener('loadedmetadata', drawProgress);
+  audio.addEventListener('loadstart', () => playerBar.classList.add('loading'));
+  audio.addEventListener('waiting', () => playerBar.classList.add('loading'));
+  for (const ev of ['playing', 'canplay', 'pause', 'error']) audio.addEventListener(ev, () => playerBar.classList.remove('loading'));
   for (const ev of ['play', 'pause']) audio.addEventListener(ev, () => { drawBar(); if (now) drawNow(); });
   audio.addEventListener('ended', () => {
     if (silenceUrl && audio.src === silenceUrl) return; // тишина из unlockAudio — это не конец трека

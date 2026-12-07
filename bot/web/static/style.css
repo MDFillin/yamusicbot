@@ -68,8 +68,9 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 body {
-  font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font: 15px/1.38 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   overscroll-behavior-y: none;
 }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
@@ -84,8 +85,8 @@ a { color: var(--link); }
   padding: 12px 16px calc(var(--nav-h) + var(--safe-bottom) + 16px);
 }
 .page > .content { flex: 1; position: relative; }
-.page.enter { animation: page-in .24s cubic-bezier(.2, .8, .2, 1); }
-@keyframes page-in { from { opacity: 0; transform: translateX(14px); } }
+.page.enter { animation: page-in .26s cubic-bezier(.22, 1, .36, 1); }
+@keyframes page-in { from { opacity: 0; transform: translateY(8px); } }
 body.has-player .page { padding-bottom: calc(var(--nav-h) + var(--player-h) + var(--safe-bottom) + 24px); }
 body.no-tabs .page { padding-bottom: calc(var(--safe-bottom) + 16px); }
 
@@ -100,7 +101,7 @@ body.no-tabs .page { padding-bottom: calc(var(--safe-bottom) + 16px); }
 .i.sm { width: 18px; height: 18px; }
 
 /* ---------- заголовки ---------- */
-.page-title { font-size: 30px; font-weight: 800; letter-spacing: -.03em; margin: 0; }
+.page-title { font-size: 28px; font-weight: 700; letter-spacing: -.015em; margin: 0; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; margin: 26px 2px 12px; }
 .section-head h2 { font-size: 20px; font-weight: 700; letter-spacing: -.01em; margin: 0; }
 .link-btn { color: var(--link); font-weight: 600; display: inline-flex; align-items: center; gap: 4px; font-size: 15px; }
@@ -131,7 +132,9 @@ body.no-tabs .page { padding-bottom: calc(var(--safe-bottom) + 16px); }
   border-radius: 20px; color: #fff; cursor: pointer;
   background: radial-gradient(120% 140% at 0% 0%, #ff7a8a 0%, #ff2e63 45%, #b3136b 100%);
   box-shadow: 0 10px 26px rgba(255, 46, 99, .28);
+  transition: transform .18s cubic-bezier(.22, 1, .36, 1), box-shadow .2s ease;
 }
+.likes-tile:active { transform: scale(.98); }
 .likes-tile::after {
   content: ""; position: absolute; right: -30px; top: -40px; width: 160px; height: 160px; border-radius: 50%;
   background: rgba(255, 255, 255, .12);
@@ -139,7 +142,7 @@ body.no-tabs .page { padding-bottom: calc(var(--safe-bottom) + 16px); }
 .likes-tile .heart { width: 56px; height: 56px; border-radius: 16px; background: rgba(255, 255, 255, .2); display: grid; place-items: center; flex: none; }
 .likes-tile .heart .i { width: 30px; height: 30px; }
 .likes-tile .meta { flex: 1; min-width: 0; }
-.likes-tile .t { font-size: 19px; font-weight: 800; letter-spacing: -.01em; }
+.likes-tile .t { font-size: 18px; font-weight: 700; letter-spacing: -.01em; }
 .likes-tile .s { opacity: .88; font-size: 14px; margin-top: 2px; }
 /* ---------- «Моя волна» ---------- */
 .wave-tile { margin-bottom: 12px; background: radial-gradient(120% 140% at 0% 0%, #7b6cff 0%, #4a3aff 45%, #1f8bff 100%); box-shadow: 0 10px 26px rgba(74, 58, 255, .28); }
@@ -230,7 +233,7 @@ body.paused .eq i { animation-play-state: paused; }
 .hero .cover { width: 184px; height: 184px; border-radius: 20px; box-shadow: 0 16px 40px rgba(0, 0, 0, .25); }
 .hero .cover .i { width: 68px; height: 68px; opacity: .9; }
 .hero .cover.round { border-radius: 50%; }
-.hero h1 { font-size: 24px; font-weight: 800; margin: 16px 0 4px; letter-spacing: -.02em; }
+.hero h1 { font-size: 23px; font-weight: 700; margin: 16px 0 4px; letter-spacing: -.015em; }
 .hero .sub { color: var(--hint); font-size: 14px; }
 .actions { display: flex; gap: 10px; margin-top: 18px; justify-content: center; width: 100%; }
 
@@ -331,7 +334,7 @@ body.has-player .upload-bar { bottom: calc(var(--nav-h) + var(--player-h) + var(
 .login-logo .i { width: 44px; height: 44px; }
 .login-logo.sm { width: 64px; height: 64px; border-radius: 20px; margin: 0 0 14px; }
 .login-logo.sm .i { width: 32px; height: 32px; }
-.login h1 { font-size: 26px; font-weight: 800; letter-spacing: -.02em; margin: 0 0 10px; }
+.login h1 { font-size: 24px; font-weight: 700; letter-spacing: -.015em; margin: 0 0 10px; }
 .login .lead { color: var(--hint); margin: 0 0 22px; max-width: 340px; line-height: 1.45; }
 .login .btn.block { max-width: 380px; }
 .login-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); padding: 10px 14px; border-radius: 12px; margin-bottom: 16px; font-size: 14px; }
@@ -666,21 +669,39 @@ details.log pre {
 .transfer-pause { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; background: var(--fill); font-size: 13px; line-height: 1.4; }
 .transfer-pause .i { flex: none; margin-top: 1px; color: var(--accent); }
 
-/* Переключатель режимов Яндекс Музыка / YouTube Music (в стиле родного .seg-full) */
+/* Переключатель режимов Яндекс Музыка / YouTube Music со скользящей пилюлей */
 .mode-switch {
+  position: relative;
   display: flex;
-  gap: 4px;
   padding: 4px;
   width: 100%;
   margin: 0 0 14px;
   border-radius: 14px;
   background: var(--fill);
 }
+.mode-switch::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .14);
+  transition: transform .28s cubic-bezier(.22, 1, .36, 1);
+  pointer-events: none;
+}
+.mode-switch.is-ytm::before {
+  transform: translateX(100%);
+}
 .login .mode-switch {
   max-width: 380px;
   margin-bottom: 18px;
 }
 .mode-switch button {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   padding: 9px 10px;
@@ -688,12 +709,31 @@ details.log pre {
   font-size: 14px;
   font-weight: 600;
   color: var(--hint);
-  transition: background .18s, color .18s, box-shadow .18s;
+  transition: color .2s ease;
 }
 .mode-switch button.on {
-  background: var(--surface);
   color: var(--accent);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .12);
+}
+.tile {
+  transition: transform .18s cubic-bezier(.22, 1, .36, 1), opacity .22s ease;
+}
+.tile:active { transform: scale(.96); }
+.row {
+  transition: background .16s ease, transform .14s ease;
+}
+#player {
+  animation: player-up .26s cubic-bezier(.22, 1, .36, 1);
+}
+#player.loading [data-act="toggle"] {
+  opacity: .55;
+  animation: pulse-load 1s ease-in-out infinite;
+}
+@keyframes player-up {
+  from { opacity: 0; transform: translateY(16px); }
+}
+@keyframes pulse-load {
+  0%, 100% { opacity: .45; transform: scale(.94); }
+  50% { opacity: 1; transform: scale(1.04); }
 }
 .login-logo.ytm {
   background: linear-gradient(135deg, #ff3b30 0%, #ff2d55 55%, #b3136b 100%);
