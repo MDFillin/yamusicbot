@@ -332,7 +332,7 @@ class YouTubeMusic:
         self._sem = asyncio.Semaphore(YTM_MAX_CONCURRENT)
         self._stream_cache: dict[tuple[str, int], tuple[float, str, str, dict[str, str]]] = {}
         self._pot_cache: dict[str, tuple[float, str]] = {}
-        self._player_js_cache: tuple[float, str] | None = None
+        self._player_js_cache: tuple[float, str, int | None] | None = None
         self.account_name: str | None = None
 
     @property
@@ -726,10 +726,10 @@ class YouTubeMusic:
             log.debug("POT provider %s error: %s", self._pot_url, e)
         return None
 
-    def _get_player_js_url(self, client: Any) -> str | None:
+    def _get_player_js_info(self, client: Any) -> tuple[str | None, int | None]:
         now = time.monotonic()
         if self._player_js_cache and self._player_js_cache[0] > now:
-            return self._player_js_cache[1]
+            return self._player_js_cache[1], self._player_js_cache[2]
         ua = (getattr(client, "headers", None) or {}).get("user-agent") or "Mozilla/5.0"
         proxies = {"http": self._proxy, "https": self._proxy} if self._proxy else None
         resp = requests.get("https://music.youtube.com/", headers={"User-Agent": ua}, proxies=proxies, timeout=10)
@@ -737,25 +737,47 @@ class YouTubeMusic:
             r'(/s/player/[a-zA-Z0-9_-]+/[^"\\]+base\.js)', resp.text,
         )
         if not m:
-            return None
+            return None, None
         pjs = m.group(1)
         if pjs.startswith("/"):
             pjs = "https://music.youtube.com" + pjs
-        self._player_js_cache = (now + 6 * 3600, pjs)
-        return pjs
+        sts: int | None = None
+        try:
+            js_resp = requests.get(pjs, headers={"User-Agent": ua}, proxies=proxies, timeout=15)
+            m_sts = re.search(r"signatureTimestamp\s*:\s*(\d+)", js_resp.text)
+            if m_sts:
+                sts = int(m_sts.group(1))
+        except Exception as e:
+            log.debug("Не удалось получить signatureTimestamp из %s: %s", pjs, e)
+        self._player_js_cache = (now + 6 * 3600, pjs, sts)
+        return pjs, sts
+
+    def _get_player_js_url(self, client: Any) -> str | None:
+        return self._get_player_js_info(client)[0]
 
     def _resolve_ugc_sync(self, video_id: str, quality: int) -> tuple[str, str, dict[str, str]] | None:
-        """Достаёт поток для приватных загруженных треков (UGC) через get_song + n-challenge."""
+        """Достаёт поток для приватных загруженных треков (UGC) через get_song(sts) + N/SIG + PO Token."""
         import yt_dlp
         from yt_dlp.extractor.youtube import YoutubeIE, jsc
-        from yt_dlp.extractor.youtube.jsc.provider import JsChallengeRequest, JsChallengeType, NChallengeInput
+        from yt_dlp.extractor.youtube.jsc.provider import (
+            JsChallengeRequest,
+            JsChallengeType,
+            NChallengeInput,
+            SigChallengeInput,
+        )
 
         client = self._ensure_client()
-        song = client.get_song(video_id)
+        pjs, sts = self._get_player_js_info(client)
+        song = client.get_song(video_id, signatureTimestamp=sts) if sts else client.get_song(video_id)
         if not isinstance(song, dict):
             return None
         af = (song.get("streamingData") or {}).get("adaptiveFormats") or []
-        audio_fmts = [f for f in af if (f.get("mimeType") or "").startswith("audio/") and f.get("url")]
+        audio_fmts = [
+            f
+            for f in af
+            if (f.get("mimeType") or "").startswith("audio/")
+            and (f.get("url") or f.get("signatureCipher") or f.get("cipher"))
+        ]
         if not audio_fmts:
             return None
         mp4_fmts = [f for f in audio_fmts if "mp4" in (f.get("mimeType") or "")]
@@ -766,33 +788,54 @@ class YouTubeMusic:
         else:
             chosen = max(pool, key=lambda f: int(f.get("bitrate") or 0))
 
-        direct = str(chosen["url"])
+        direct = chosen.get("url")
+        s_param: str | None = None
+        sp_param = "sig"
+        if not direct:
+            sc = chosen.get("signatureCipher") or chosen.get("cipher")
+            if not sc:
+                return None
+            sc_qs = parse_qs(str(sc), keep_blank_values=True)
+            direct = (sc_qs.get("url") or [""])[0]
+            s_param = (sc_qs.get("s") or [None])[0]
+            sp_param = (sc_qs.get("sp") or ["sig"])[0]
+            if not direct:
+                return None
+
         mime = (chosen.get("mimeType") or "audio/mp4").split(";", 1)[0].strip()
-        parsed = urlparse(direct)
+        parsed = urlparse(str(direct))
         qs = parse_qs(parsed.query, keep_blank_values=True)
-        if "n" in qs and qs["n"]:
-            n_val = qs["n"][0]
-            pjs = self._get_player_js_url(client)
-            if pjs:
-                ydl_opts: dict[str, Any] = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "js_runtimes": {"deno": {}, "node": {}},
-                }
-                if self._proxy:
-                    ydl_opts["proxy"] = self._proxy
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ie = YoutubeIE(ydl)
-                    director = jsc._director.initialize_jsc_director(ie)
-                    req = JsChallengeRequest(JsChallengeType.N, NChallengeInput(pjs, [n_val]))
-                    for item in director.bulk_solve([req]):
-                        resp = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
-                        inner = getattr(resp, "response", resp)
-                        out = getattr(inner, "output", None)
-                        results = getattr(out, "results", None)
-                        if isinstance(results, dict) and n_val in results and results[n_val]:
-                            qs["n"] = [str(results[n_val])]
-                            break
+        n_val = (qs.get("n") or [None])[0]
+
+        if pjs and (n_val or s_param):
+            reqs: list[JsChallengeRequest] = []
+            if n_val:
+                reqs.append(JsChallengeRequest(JsChallengeType.N, NChallengeInput(pjs, [n_val])))
+            if s_param:
+                reqs.append(JsChallengeRequest(JsChallengeType.SIG, SigChallengeInput(pjs, [s_param])))
+            ydl_opts: dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "js_runtimes": {"deno": {}, "node": {}},
+            }
+            if self._proxy:
+                ydl_opts["proxy"] = self._proxy
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ie = YoutubeIE(ydl)
+                director = jsc._director.initialize_jsc_director(ie)
+                for item in director.bulk_solve(reqs):
+                    req_obj = item[0] if isinstance(item, tuple) and len(item) >= 2 else None
+                    resp = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                    inner = getattr(resp, "response", resp)
+                    out = getattr(inner, "output", None)
+                    results = getattr(out, "results", None)
+                    if not isinstance(results, dict):
+                        continue
+                    rtype = getattr(req_obj, "type", None) or getattr(inner, "type", None)
+                    if rtype == JsChallengeType.N and n_val and results.get(n_val):
+                        qs["n"] = [str(results[n_val])]
+                    elif rtype == JsChallengeType.SIG and s_param and results.get(s_param):
+                        qs[sp_param] = [str(results[s_param])]
 
         pot = self._fetch_pot_sync(video_id) or self._fetch_pot_sync()
         if pot:
@@ -808,7 +851,7 @@ class YouTubeMusic:
         return direct, mime, hdrs
 
     async def get_stream_url(
-        self, video_id: str, quality: int = 320, *, fresh: bool = False,
+        self, video_id: str, quality: int = 320, *, fresh: bool = False, is_upload: bool = False,
     ) -> tuple[str, str, dict[str, str]]:
         """Прямая ссылка на аудиопоток для плеера Mini App: (url, content_type, http_headers)."""
         key = (video_id, quality)
@@ -819,6 +862,12 @@ class YouTubeMusic:
 
         def _extract() -> tuple[str, str, dict[str, str]]:
             import yt_dlp
+
+            if is_upload:
+                ugc = self._resolve_ugc_sync(video_id, quality)
+                if ugc is not None:
+                    return ugc
+                raise YtmUnavailableError("Не удалось получить поток для загруженного трека")
 
             # m4a (AAC) играет нативно и на iOS Safari, и в Android/Desktop WebView
             fmt = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
@@ -904,28 +953,29 @@ class YouTubeMusic:
             import yt_dlp
 
             url = f"https://music.youtube.com/watch?v={track.id}"
-            attempts: list[list[str] | None] = [["android_music"], None]
             last_err: Exception | None = None
-            with tempfile.TemporaryDirectory(prefix="ytm-dl-") as tmp:
-                for clients in attempts:
-                    outtmpl = str(Path(tmp) / "audio.%(ext)s")
-                    opts = self._ytdlp_opts(
-                        cookie_file=None,
-                        fmt="bestaudio/best",
-                        outtmpl=outtmpl,
-                        player_client=clients,
-                    )
-                    try:
-                        with yt_dlp.YoutubeDL(opts) as ydl:
-                            ydl.download([url])
-                        files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
-                        if files:
-                            return files[0].read_bytes(), files[0].suffix.lower()
-                    except Exception as e:
-                        last_err = e
-                        log.debug("yt-dlp download %s failed: %s", clients, e)
-                        if "Video unavailable" in str(e) or "Private video" in str(e):
-                            break
+            if not track.is_upload:
+                attempts: list[list[str] | None] = [["android_music"], None]
+                with tempfile.TemporaryDirectory(prefix="ytm-dl-") as tmp:
+                    for clients in attempts:
+                        outtmpl = str(Path(tmp) / "audio.%(ext)s")
+                        opts = self._ytdlp_opts(
+                            cookie_file=None,
+                            fmt="bestaudio/best",
+                            outtmpl=outtmpl,
+                            player_client=clients,
+                        )
+                        try:
+                            with yt_dlp.YoutubeDL(opts) as ydl:
+                                ydl.download([url])
+                            files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
+                            if files:
+                                return files[0].read_bytes(), files[0].suffix.lower()
+                        except Exception as e:
+                            last_err = e
+                            log.debug("yt-dlp download %s failed: %s", clients, e)
+                            if "Video unavailable" in str(e) or "Private video" in str(e):
+                                break
 
             # Fallback для загруженных UGC-треков: качаем напрямую по расшифрованному URL из get_song
             ugc = self._resolve_ugc_sync(track.id, bitrate)

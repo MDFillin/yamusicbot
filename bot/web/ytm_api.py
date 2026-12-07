@@ -46,7 +46,10 @@ def ytm_track_json(t: YtmTrack, signer: MediaSigner, user_id: int, index: int | 
         "duration": (t.duration_ms or 0) // 1000,
         "cover": t.cover_url,
         "available": t.available,
-        "stream": f"/media/ytm/stream/{t.id}?{signer.sign('ytm_stream', user_id, t.id)}",
+        "stream": (
+            f"/media/ytm/stream/{t.id}?{signer.sign('ytm_stream', user_id, t.id)}"
+            f"{'&ugc=1' if t.is_upload else ''}"
+        ),
         "download": f"/media/ytm/download/{t.id}?{signer.sign('ytm_download', user_id, t.id)}",
         "filename": t.filename,
         "is_upload": t.is_upload,
@@ -452,6 +455,7 @@ async def media_ytm_stream(request: web.Request) -> web.StreamResponse:
     ctx = request.app[CTX]
     user_id, ytm, track_id = await _ytm_media_account(request, "ytm_stream")
     quality = get_quality(ctx.store, ctx.config, user_id, "stream")
+    is_upload = request.query.get("ugc") == "1"
     range_hdr = request.headers.get("Range")
 
     if ctx.ytm_http is None or ctx.ytm_http.closed:
@@ -460,7 +464,9 @@ async def media_ytm_stream(request: web.Request) -> web.StreamResponse:
     upstream = None
     ctype = "audio/mp4"
     for attempt in range(2):
-        url, ctype, yt_headers = await ytm.get_stream_url(track_id, quality, fresh=attempt > 0)
+        url, ctype, yt_headers = await ytm.get_stream_url(
+            track_id, quality, fresh=attempt > 0, is_upload=is_upload,
+        )
         req_headers = dict(yt_headers)
         if range_hdr:
             req_headers["Range"] = range_hdr
