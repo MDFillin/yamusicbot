@@ -73,7 +73,7 @@ body {
   overscroll-behavior-y: none;
 }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
-input { font: inherit; color: inherit; }
+input, textarea { font: inherit; color: inherit; }
 img { display: block; }
 a { color: var(--link); }
 [hidden] { display: none !important; }
@@ -666,59 +666,74 @@ details.log pre {
 .transfer-pause { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; background: var(--fill); font-size: 13px; line-height: 1.4; }
 .transfer-pause .i { flex: none; margin-top: 1px; color: var(--accent); }
 
-/* Переключатель режимов Яндекс Музыка / YouTube Music */
+/* Переключатель режимов Яндекс Музыка / YouTube Music (в стиле родного .seg-full) */
 .mode-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
   gap: 4px;
   padding: 4px;
-  margin: 0 0 12px;
+  width: 100%;
+  margin: 0 0 14px;
   border-radius: 14px;
-  background: var(--card, rgba(128, 128, 128, 0.14));
+  background: var(--fill);
+}
+.login .mode-switch {
+  max-width: 380px;
+  margin-bottom: 18px;
 }
 .mode-switch button {
-  border: 0;
-  border-radius: 10px;
+  flex: 1;
+  min-width: 0;
   padding: 9px 10px;
-  font: inherit;
-  font-size: 13px;
+  border-radius: 10px;
+  font-size: 14px;
   font-weight: 600;
-  color: var(--muted, #888);
-  background: transparent;
-  cursor: pointer;
-  transition: background 0.18s, color 0.18s;
+  color: var(--hint);
+  transition: background .18s, color .18s, box-shadow .18s;
 }
-.mode-switch button.active {
-  background: var(--accent, #fc0);
-  color: #111;
+.mode-switch button.on {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .12);
 }
-.mode-switch button.active.ytm {
-  background: #ff0033;
-  color: #fff;
+.login-logo.ytm {
+  background: linear-gradient(135deg, #ff3b30 0%, #ff2d55 55%, #b3136b 100%);
+  box-shadow: 0 16px 36px rgba(255, 45, 85, .32);
 }
 .ytm-browser-card {
+  width: 100%;
+  max-width: 380px;
   margin-top: 14px;
   padding: 14px;
-  border-radius: 16px;
-  background: var(--card, rgba(128, 128, 128, 0.12));
+  border-radius: var(--radius);
+  background: var(--surface);
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 .ytm-browser-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.ytm-browser-card .hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--hint);
 }
 .ytm-headers-box {
   width: 100%;
-  box-sizing: border-box;
-  border-radius: 10px;
-  border: 1px solid rgba(128, 128, 128, 0.3);
-  background: var(--bg, #111);
-  color: var(--fg, #fff);
-  padding: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--sep);
+  background: var(--bg);
+  color: var(--text);
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.4;
   resize: vertical;
+  outline: 0;
+}
+.ytm-headers-box:focus {
+  border-color: var(--accent);
 }

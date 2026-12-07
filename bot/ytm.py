@@ -314,7 +314,7 @@ class YouTubeMusic:
         self.max_bitrate = max_bitrate
         self._client = ytmusic_client
         self._sem = asyncio.Semaphore(YTM_MAX_CONCURRENT)
-        self._stream_cache: dict[tuple[str, int], tuple[float, str, str]] = {}
+        self._stream_cache: dict[tuple[str, int], tuple[float, str, str, dict[str, str]]] = {}
         self.account_name: str | None = None
 
     @property
@@ -384,12 +384,12 @@ class YouTubeMusic:
 
     # ---------- библиотека, поиск, плейлисты ----------
 
-    async def liked_tracks(self, limit: int = 500) -> list[YtmTrack]:
+    async def liked_tracks(self, limit: int = 200) -> list[YtmTrack]:
         data = await self._call("get_liked_songs", limit=limit)
         items = (data or {}).get("tracks") or []
         return [t for item in items if (t := _parse_track(item)) is not None]
 
-    async def liked_ids(self, limit: int = 1000) -> set[str]:
+    async def liked_ids(self, limit: int = 200) -> set[str]:
         return {t.id for t in await self.liked_tracks(limit=limit)}
 
     async def playlists(self, limit: int = 100) -> list[YtmPlaylist]:
@@ -486,6 +486,27 @@ class YouTubeMusic:
             available=(data.get("playabilityStatus") or {}).get("status", "OK") == "OK",
         )
 
+    async def search_kind(self, query: str, kind: str = "track", limit: int = 25) -> list[Any]:
+        """Быстрый поиск только одного типа (1 запрос к YouTube вместо 4)."""
+        q = query.strip()
+        if not q:
+            return []
+        yt_filter = {
+            "track": "songs",
+            "album": "albums",
+            "artist": "artists",
+            "playlist": "community_playlists",
+        }.get(kind, "songs")
+        raw = await self._call("search", q, filter=yt_filter, limit=limit)
+        items = raw if isinstance(raw, list) else []
+        if kind == "track":
+            return [t for item in items if (t := _parse_track(item)) is not None]
+        if kind == "album":
+            return [a for item in items if (a := _parse_album(item)) is not None]
+        if kind == "artist":
+            return [a for item in items if (a := _parse_artist(item)) is not None]
+        return [p for item in items if (p := _parse_playlist(item)) is not None]
+
     async def search(self, query: str, limit: int = 20) -> YtmSearchResult:
         q = query.strip()
         if not q:
@@ -570,16 +591,25 @@ class YouTubeMusic:
 
     # ---------- стриминг и скачивание через yt-dlp ----------
 
-    def _ytdlp_opts(self, *, cookie_file: Path | None, fmt: str, outtmpl: str | None = None) -> dict[str, Any]:
+    def _ytdlp_opts(
+        self,
+        *,
+        cookie_file: Path | None = None,
+        fmt: str,
+        outtmpl: str | None = None,
+        player_client: list[str] | None = None,
+    ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "format": fmt,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "extract_flat": False,
-            "socket_timeout": 20,
-            "retries": 2,
+            "socket_timeout": 15,
+            "retries": 1,
         }
+        if player_client:
+            opts["extractor_args"] = {"youtube": {"player_client": player_client}}
         if outtmpl:
             opts["outtmpl"] = outtmpl
         if self._proxy:
@@ -588,15 +618,17 @@ class YouTubeMusic:
             opts["cookiefile"] = str(cookie_file)
         return opts
 
-    async def get_stream_url(self, video_id: str, quality: int = 320, *, fresh: bool = False) -> tuple[str, str]:
-        """Прямая ссылка на аудиопоток для плеера Mini App: (url, content_type)."""
+    async def get_stream_url(
+        self, video_id: str, quality: int = 320, *, fresh: bool = False,
+    ) -> tuple[str, str, dict[str, str]]:
+        """Прямая ссылка на аудиопоток для плеера Mini App: (url, content_type, http_headers)."""
         key = (video_id, quality)
         if not fresh and key in self._stream_cache:
-            exp, url, ctype = self._stream_cache[key]
+            exp, url, ctype, hdrs = self._stream_cache[key]
             if exp > time.monotonic():
-                return url, ctype
+                return url, ctype, hdrs
 
-        def _extract() -> tuple[str, str]:
+        def _extract() -> tuple[str, str, dict[str, str]]:
             import yt_dlp
 
             # m4a (AAC) играет нативно и на iOS Safari, и в Android/Desktop WebView
@@ -604,19 +636,47 @@ class YouTubeMusic:
             if quality <= 128:
                 fmt = "bestaudio[ext=m4a][abr<=140]/bestaudio[abr<=140]/bestaudio[ext=m4a]/bestaudio/best"
             url = f"https://music.youtube.com/watch?v={video_id}"
+
+            # Сначала пробуем БЕЗ кук (android_music -> default): для публичного каталога YouTube
+            # это работает за ~1 сек без ошибки "The page needs to be reloaded".
+            # Куки используем только как fallback (например, для приватных загруженных треков).
+            attempts: list[tuple[list[str] | None, bool]] = [
+                (["android_music"], False),
+                (None, False),
+            ]
+            if self._cookie_header():
+                attempts.append((None, True))
+
+            last_err: Exception | None = None
+            info: dict[str, Any] | None = None
             with tempfile.TemporaryDirectory(prefix="ytm-st-") as tmp:
-                cookie_file = None
-                if cookie := self._cookie_header():
-                    cookie_file = Path(tmp) / "cookies.txt"
-                    _write_netscape_cookies(cookie, cookie_file)
-                with yt_dlp.YoutubeDL(self._ytdlp_opts(cookie_file=cookie_file, fmt=fmt)) as ydl:
-                    info = ydl.extract_info(url, download=False)
-            if not isinstance(info, dict):
-                raise YtmUnavailableError("Не удалось получить поток трека")
-            direct = info.get("url")
+                cookie_file: Path | None = None
+                for clients, use_cookies in attempts:
+                    if use_cookies and cookie_file is None:
+                        cookie = self._cookie_header()
+                        if cookie:
+                            cookie_file = Path(tmp) / "cookies.txt"
+                            _write_netscape_cookies(cookie, cookie_file)
+                    opts = self._ytdlp_opts(
+                        cookie_file=cookie_file if use_cookies else None,
+                        fmt=fmt,
+                        player_client=clients,
+                    )
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            res = ydl.extract_info(url, download=False)
+                        if isinstance(res, dict) and res.get("url"):
+                            info = res
+                            break
+                    except Exception as e:
+                        last_err = e
+                        log.debug("yt-dlp %s (cookies=%s) failed for %s: %s", clients, use_cookies, video_id, e)
+
+            if info is None:
+                raise YtmUnavailableError(f"Не удалось получить аудиопоток: {last_err or 'нет доступных форматов'}")
+
+            direct = str(info["url"])
             ext = (info.get("ext") or "m4a").lower()
-            if not direct:
-                raise YtmUnavailableError("YouTube Music не отдал аудиопоток для этого трека")
             ctype = {
                 "m4a": "audio/mp4",
                 "mp4": "audio/mp4",
@@ -624,18 +684,20 @@ class YouTubeMusic:
                 "opus": "audio/webm",
                 "mp3": "audio/mpeg",
             }.get(ext, "audio/mp4")
-            return str(direct), ctype
+            raw_hdrs = info.get("http_headers") or {}
+            hdrs = {str(k): str(v) for k, v in raw_hdrs.items() if isinstance(k, str) and isinstance(v, str)}
+            return direct, ctype, hdrs
 
         async with self._sem:
             try:
-                direct, ctype = await asyncio.to_thread(_extract)
+                direct, ctype, hdrs = await asyncio.to_thread(_extract)
             except YtmError:
                 raise
             except Exception as e:
                 raise YtmUnavailableError(f"Не удалось получить аудиопоток: {e}") from e
 
-        self._stream_cache[key] = (time.monotonic() + YTM_STREAM_TTL, direct, ctype)
-        return direct, ctype
+        self._stream_cache[key] = (time.monotonic() + YTM_STREAM_TTL, direct, ctype, hdrs)
+        return direct, ctype, hdrs
 
     async def _fetch_cover(self, url: str | None) -> bytes | None:
         if not url:
@@ -660,19 +722,39 @@ class YouTubeMusic:
             import yt_dlp
 
             url = f"https://music.youtube.com/watch?v={track.id}"
+            attempts: list[tuple[list[str] | None, bool]] = [
+                (["android_music"], False),
+                (None, False),
+            ]
+            if self._cookie_header():
+                attempts.append((None, True))
+
+            last_err: Exception | None = None
             with tempfile.TemporaryDirectory(prefix="ytm-dl-") as tmp:
-                cookie_file = None
-                if cookie := self._cookie_header():
-                    cookie_file = Path(tmp) / "cookies.txt"
-                    _write_netscape_cookies(cookie, cookie_file)
-                outtmpl = str(Path(tmp) / "audio.%(ext)s")
-                opts = self._ytdlp_opts(cookie_file=cookie_file, fmt="bestaudio/best", outtmpl=outtmpl)
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([url])
-                files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
-                if not files:
-                    raise YtmUnavailableError("yt-dlp не сохранил аудиофайл")
-                return files[0].read_bytes(), files[0].suffix.lower()
+                cookie_file: Path | None = None
+                for clients, use_cookies in attempts:
+                    if use_cookies and cookie_file is None:
+                        cookie = self._cookie_header()
+                        if cookie:
+                            cookie_file = Path(tmp) / "cookies.txt"
+                            _write_netscape_cookies(cookie, cookie_file)
+                    outtmpl = str(Path(tmp) / "audio.%(ext)s")
+                    opts = self._ytdlp_opts(
+                        cookie_file=cookie_file if use_cookies else None,
+                        fmt="bestaudio/best",
+                        outtmpl=outtmpl,
+                        player_client=clients,
+                    )
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            ydl.download([url])
+                        files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
+                        if files:
+                            return files[0].read_bytes(), files[0].suffix.lower()
+                    except Exception as e:
+                        last_err = e
+                        log.debug("yt-dlp download %s (cookies=%s) failed: %s", clients, use_cookies, e)
+            raise YtmUnavailableError(f"Не удалось скачать трек из YouTube Music: {last_err or 'файл не сохранён'}")
 
         async with self._sem:
             try:

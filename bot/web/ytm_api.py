@@ -164,15 +164,37 @@ async def api_ytm_logout(request: web.Request) -> web.Response:
 
 # ---------- делегаты для общих ручек /api/* в режиме ytm ----------
 
-async def handle_ytm_library(ytm: YouTubeMusic) -> web.Response:
-    playlists, liked_ids = await asyncio.gather(ytm.playlists(), ytm.liked_ids())
+async def handle_ytm_library(request: web.Request, ytm: YouTubeMusic) -> web.Response:
+    from bot.web.app import CTX, USER
+
+    ctx = request.app[CTX]
+    user_id = request[USER].id
+    cache_key = (user_id, "ytm_lib")
+    cached = ctx.sources.get(cache_key)
+    if cached is not None:
+        return web.json_response(cached)
+
+    tasks: list[Any] = [ytm.playlists(limit=100), ytm.liked_tracks(limit=200)]
+    if ytm.can_upload:
+        tasks.append(ytm.uploaded_tracks(limit=200))
+    results = await asyncio.gather(*tasks)
+    playlists = results[0]
+    liked = results[1]
+    uploads = results[2] if len(results) > 2 else []
+
+    # Прогреваем кэш источников, чтобы открытие «Мне нравится» и «Загрузок» было мгновенным
+    ctx.sources.set((user_id, "ytm_src", "likes", ""), ("Мне нравится", None, None, None, liked))
+    if ytm.can_upload:
+        ctx.sources.set((user_id, "ytm_src", "uploads", ""), ("Загруженные треки", None, None, None, uploads))
+
     items = [ytm_playlist_json(p) for p in playlists]
     if ytm.can_upload:
-        uploads = await ytm.uploaded_tracks(limit=500)
         items.insert(0, ytm_playlist_json(
             YtmPlaylist(id="UPLOADS", title="Загруженные треки", count=len(uploads), is_uploads=True)
         ))
-    return web.json_response({"liked_ids": sorted(liked_ids), "playlists": items})
+    payload = {"liked_ids": sorted({t.id for t in liked}), "playlists": items}
+    ctx.sources.set(cache_key, payload)
+    return web.json_response(payload)
 
 
 async def handle_ytm_source(request: web.Request, ytm: YouTubeMusic) -> web.Response:
@@ -187,22 +209,29 @@ async def handle_ytm_source(request: web.Request, ytm: YouTubeMusic) -> web.Resp
     offset = max(int(request.query.get("offset", 0)), 0)
     limit = min(max(int(request.query.get("limit", 50)), 1), PAGE_LIMIT)
 
-    title, subtitle, cover, own_kind = "", None, None, None
-    if src == "likes":
-        title = "Мне нравится"
-        tracks = await ytm.liked_tracks()
-    elif src == "uploads" or (src == "pl" and ref == "UPLOADS"):
-        title = "Загруженные треки"
-        tracks = await ytm.uploaded_tracks()
-    elif src == "pl":
-        pl, tracks = await ytm.playlist_tracks(ref)
-        title, cover, own_kind = pl.title, pl.cover_url, pl.id
-    elif src == "alb":
-        alb, tracks = await ytm.album_tracks(ref)
-        title, subtitle, cover = alb.title, alb.artists or None, alb.cover_url
-    else:  # art
-        art, tracks = await ytm.artist_tracks(ref)
-        title, cover = art.name, art.cover_url
+    is_up = src == "pl" and ref == "UPLOADS"
+    cache_key = (user_id, "ytm_src", "uploads" if is_up else src, "" if is_up else ref)
+    cached = ctx.sources.get(cache_key)
+    if cached is not None:
+        title, subtitle, cover, own_kind, tracks = cached
+    else:
+        title, subtitle, cover, own_kind = "", None, None, None
+        if src == "likes":
+            title = "Мне нравится"
+            tracks = await ytm.liked_tracks(limit=250)
+        elif src == "uploads" or (src == "pl" and ref == "UPLOADS"):
+            title = "Загруженные треки"
+            tracks = await ytm.uploaded_tracks(limit=250)
+        elif src == "pl":
+            pl, tracks = await ytm.playlist_tracks(ref, limit=250)
+            title, cover, own_kind = pl.title, pl.cover_url, pl.id
+        elif src == "alb":
+            alb, tracks = await ytm.album_tracks(ref)
+            title, subtitle, cover = alb.title, alb.artists or None, alb.cover_url
+        else:  # art
+            art, tracks = await ytm.artist_tracks(ref)
+            title, cover = art.name, art.cover_url
+        ctx.sources.set(cache_key, (title, subtitle, cover, own_kind, tracks))
 
     page = tracks[offset : offset + limit]
     return web.json_response({
@@ -230,15 +259,15 @@ async def handle_ytm_search(request: web.Request, ytm: YouTubeMusic) -> web.Resp
         return web.json_response({"type": type_, "items": []})
     ctx = request.app[CTX]
     user_id = request[USER].id
-    result = await ytm.search(query, limit=25)
+    found = await ytm.search_kind(query, type_, limit=25)
     if type_ == "track":
-        items = [ytm_track_json(t, ctx.signer, user_id) for t in result.tracks]
+        items = [ytm_track_json(t, ctx.signer, user_id) for t in found]
     elif type_ == "album":
-        items = [ytm_album_json(a) for a in result.albums]
+        items = [ytm_album_json(a) for a in found]
     elif type_ == "artist":
-        items = [ytm_artist_json(a) for a in result.artists]
+        items = [ytm_artist_json(a) for a in found]
     else:
-        items = [ytm_playlist_json(p) for p in result.playlists]
+        items = [ytm_playlist_json(p) for p in found]
     return web.json_response({"type": type_, "items": items, "corrected": None})
 
 
@@ -280,6 +309,7 @@ async def handle_ytm_upload(request: web.Request, ytm: YouTubeMusic) -> web.Resp
     )
     status = await ytm.upload_song(prepared, name)
     ctx.admin.count(user_id, "upload")
+    ctx.invalidate(user_id)
     if status == "duplicate":
         notes.append("Трек уже был загружен ранее в раздел «Загрузки» YouTube Music")
     return web.json_response({"name": name, "notes": notes, "provider": "ytm", "status": status})
@@ -312,36 +342,43 @@ async def media_ytm_stream(request: web.Request) -> web.StreamResponse:
     ctx = request.app[CTX]
     user_id, ytm, track_id = await _ytm_media_account(request, "ytm_stream")
     quality = get_quality(ctx.store, ctx.config, user_id, "stream")
-    headers = {"Range": request.headers["Range"]} if "Range" in request.headers else {}
+    range_hdr = request.headers.get("Range")
+
+    if ctx.ytm_http is None or ctx.ytm_http.closed:
+        ctx.ytm_http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60))
 
     upstream = None
     ctype = "audio/mp4"
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as http:
-        for attempt in range(2):
-            url, ctype = await ytm.get_stream_url(track_id, quality, fresh=attempt > 0)
-            upstream = await http.get(url, headers=headers, proxy=ctx.config.ytm_proxy)
-            if upstream.status < 400 or attempt == 1:
-                break
-            upstream.release()
+    for attempt in range(2):
+        url, ctype, yt_headers = await ytm.get_stream_url(track_id, quality, fresh=attempt > 0)
+        req_headers = dict(yt_headers)
+        if range_hdr:
+            req_headers["Range"] = range_hdr
+        upstream = await ctx.ytm_http.get(url, headers=req_headers, proxy=ctx.config.ytm_proxy)
+        if upstream.status < 400 or attempt == 1:
+            break
+        upstream.release()
+    try:
+        if upstream is None or upstream.status >= 400:
+            code = upstream.status if upstream is not None else 502
+            raise web.HTTPBadGateway(text=f"YouTube Music ответил {code}")
+        resp = web.StreamResponse(status=upstream.status)
+        for name in ("Content-Length", "Content-Range"):
+            if name in upstream.headers:
+                resp.headers[name] = upstream.headers[name]
+        resp.content_type = ctype
+        resp.headers["Accept-Ranges"] = "bytes"
+        resp.headers["Cache-Control"] = "private, max-age=1800"
+        await resp.prepare(request)
         try:
-            if upstream.status >= 400:
-                raise web.HTTPBadGateway(text=f"YouTube Music ответил {upstream.status}")
-            resp = web.StreamResponse(status=upstream.status)
-            for name in ("Content-Length", "Content-Range"):
-                if name in upstream.headers:
-                    resp.headers[name] = upstream.headers[name]
-            resp.content_type = ctype
-            resp.headers["Accept-Ranges"] = "bytes"
-            resp.headers["Cache-Control"] = "private, max-age=1800"
-            await resp.prepare(request)
-            try:
-                async for chunk in upstream.content.iter_chunked(64 * 1024):
-                    await resp.write(chunk)
-                await resp.write_eof()
-            except (ConnectionResetError, aiohttp.ClientConnectionError):
-                pass
-            return resp
-        finally:
+            async for chunk in upstream.content.iter_chunked(64 * 1024):
+                await resp.write(chunk)
+            await resp.write_eof()
+        except (ConnectionResetError, aiohttp.ClientConnectionError):
+            pass
+        return resp
+    finally:
+        if upstream is not None:
             upstream.release()
 
 

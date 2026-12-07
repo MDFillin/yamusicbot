@@ -517,14 +517,18 @@
     const name = tgUser ? [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ') : 'Вы';
 
     // Аккаунт
+    const ytm = isYtm();
     const account = group('Аккаунт',
       h('div', { class: 'card' },
         h('div', { class: 'account-card' }, avatarEl('lg'),
-          h('div', { class: 'meta' }, h('div', { class: 'title' }, name), h('div', { class: 'sub' }, `Яндекс: ${me.login || '—'}`)),
-          me.has_plus ? h('span', { class: 'badge plus' }, 'Плюс') : h('span', { class: 'badge' }, 'без Плюса')),
+          h('div', { class: 'meta' }, h('div', { class: 'title' }, name),
+            h('div', { class: 'sub' }, ytm ? `YouTube Music: ${me.login || '—'}` : `Яндекс: ${me.login || '—'}`)),
+          ytm
+            ? h('span', { class: `badge${me.can_upload ? ' plus' : ''}` }, me.can_upload ? 'браузер' : 'OAuth')
+            : (me.has_plus ? h('span', { class: 'badge plus' }, 'Плюс') : h('span', { class: 'badge' }, 'без Плюса'))),
         h('div', { class: 'list' },
           h('button', { class: 'row set-row', onclick: () => showLogin(true) }, h('span', { class: 'set-icon' }, icon('refresh', 'sm')),
-            h('div', { class: 'meta' }, h('div', { class: 'title' }, 'Сменить аккаунт Яндекса')), icon('chevron', 'sm')),
+            h('div', { class: 'meta' }, h('div', { class: 'title' }, ytm ? 'Сменить аккаунт YouTube Music' : 'Сменить аккаунт Яндекса')), icon('chevron', 'sm')),
           h('button', { class: 'row set-row danger', onclick: logout }, h('span', { class: 'set-icon' }, icon('logout', 'sm')),
             h('div', { class: 'meta' }, h('div', { class: 'title' }, 'Отключить аккаунт'))))));
 
@@ -609,7 +613,7 @@
 
     root.append(
       h('div', { class: 'lib-head' }, h('div', {}, h('div', { class: 'hello' }, 'Медиатека'), h('h1', { class: 'page-title' }, 'Настройки'))),
-      adminBox, account, tokenBox, look, quality, misc);
+      adminBox, account, ytm ? null : tokenBox, look, quality, misc);
   }
 
   async function logout() {
@@ -644,8 +648,8 @@
   function modeSwitcher() {
     const ytm = isYtm();
     return h('div', { class: 'mode-switch', role: 'tablist', 'aria-label': 'Сервис музыки' },
-      h('button', { class: ytm ? '' : 'active', onclick: () => switchMode('ym') }, 'Яндекс Музыка'),
-      h('button', { class: ytm ? 'active ytm' : '', onclick: () => switchMode('ytm') }, 'YouTube Music'));
+      h('button', { class: ytm ? '' : 'on', onclick: () => switchMode('ym') }, 'Яндекс Музыка'),
+      h('button', { class: ytm ? 'on' : '', onclick: () => switchMode('ytm') }, 'YouTube Music'));
   }
 
   // ---------- админ-панель (только для ADMIN_IDS; сервер проверяет это сам, здесь — лишь интерфейс) ----------
@@ -1965,10 +1969,11 @@
         const cover = info.cover
           ? coverEl(info.cover, shape, fallback)
           : h('div', { class: `cover ${shape}`, style: src === 'likes' ? 'background:radial-gradient(120% 140% at 0% 0%,#ff7a8a,#ff2e63 45%,#b3136b)' : null }, icon(fallback));
+        const hasMenu = !isYtm() || info.own_kind != null;
         put(hero,
           info.cover ? h('div', { class: 'hero-bg' }, h('div', { style: `background-image:${cssUrl(info.cover)}` })) : '',
           cover, h('h1', {}, info.title), h('div', { class: 'sub' }, sub),
-          info.total ? h('div', { class: 'actions' }, play, mix, more) : null);
+          info.total ? h('div', { class: 'actions' }, play, mix, hasMenu ? more : null) : null);
       }
 
       async function more() {
@@ -2020,17 +2025,18 @@
       }
 
       function sourceMenu() {
+        const ytm = isYtm();
         const kind = info.own_kind;
         const own = kind != null;
-        const isTarget = own && state.me.upload_target === kind;
+        const isTarget = !ytm && own && state.me.upload_target === kind;
         openSheet([
           h('div', { class: 'sheet-title' }, info.title),
           h('div', { class: 'card list' },
-            menuRow('send', `Отправить ${tracksWord(info.total)} в чат`, sendAll),
-            own && menuRow('plus', 'Добавить треки из других плейлистов', () => mergeIntoSheet(kind, info.title, reload)),
-            !own && src !== 'art' && menuRow('copy', src === 'likes' ? 'Скопировать в плейлист' : 'Скопировать в свой плейлист',
+            !ytm && menuRow('send', `Отправить ${tracksWord(info.total)} в чат`, sendAll),
+            !ytm && own && menuRow('plus', 'Добавить треки из других плейлистов', () => mergeIntoSheet(kind, info.title, reload)),
+            !ytm && !own && src !== 'art' && menuRow('copy', src === 'likes' ? 'Скопировать в плейлист' : 'Скопировать в свой плейлист',
               () => copyToSheet({ src, ref: info.ref || ref, title: info.title })),
-            own && menuRow('pin', isTarget ? 'Не загружать сюда файлы из чата' : 'Загружать сюда файлы из чата', () => setTarget(isTarget ? null : kind)),
+            !ytm && own && menuRow('pin', isTarget ? 'Не загружать сюда файлы из чата' : 'Загружать сюда файлы из чата', () => setTarget(isTarget ? null : kind)),
             own && menuRow('edit', 'Переименовать', () => promptSheet('Переименовать плейлист', 'Название', info.title, 'Сохранить', async (title) => {
               await api(`/api/playlists/${kind}`, { method: 'PATCH', body: { title } });
               info.title = title;
@@ -2734,14 +2740,14 @@
       const brBtn = h('button', { class: 'btn block', onclick: () => submitYtmBrowser(brBtn, ta) }, icon('upload', 'sm'), 'Войти через браузер (с загрузкой треков)');
       put(box,
         modeSwitcher(),
-        h('div', { class: 'login-logo' }, icon('music')),
-        h('h1', {}, switching ? 'Сменить аккаунт YouTube Music' : 'Подключите YouTube Music'),
+        h('div', { class: 'login-logo ytm' }, icon('music')),
+        h('h1', {}, switching ? 'Сменить аккаунт' : 'Подключите YouTube Music'),
         h('p', { class: 'lead' }, 'Медиатека, поиск, лайки, плейлисты, плеер, скачивание MP3 и загрузка своих треков.'),
         error ? h('div', { class: 'login-error' }, error) : null,
         oauthBtn,
         h('div', { class: 'ytm-browser-card' },
-          h('div', { class: 'ytm-browser-title' }, 'Вход через браузер (открывает загрузку своих треков)'),
-          h('div', { class: 'hint' }, 'music.youtube.com → F12 → Network → запрос browse → Copy as cURL'),
+          h('div', { class: 'ytm-browser-title' }, 'Вход через браузер'),
+          h('div', { class: 'hint' }, 'Открывает всё, включая загрузку своих треков. В Firefox/Chrome: music.youtube.com → F12 → Сеть → POST browse → Копировать как cURL.'),
           ta, brBtn),
         back);
     }
@@ -2911,7 +2917,9 @@
     const duration = (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : t.duration) * 1000;
     if (heard.ms >= neededMs(duration)) {
       heard.sent = true;
-      api('/api/stats/played', { method: 'POST', body: { id: String(t.id), ms: Math.round(heard.ms) } }).catch(() => {});
+      if (t.provider !== 'ytm' && !isYtm()) {
+        api('/api/stats/played', { method: 'POST', body: { id: String(t.id), ms: Math.round(heard.ms) } }).catch(() => {});
+      }
     }
   }
 

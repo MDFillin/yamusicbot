@@ -160,6 +160,7 @@ class WebContext:
     shared: SharedPlaylists | None = None
     ytm_accounts: YtmAccounts | None = None
     http: aiohttp.ClientSession | None = None
+    ytm_http: aiohttp.ClientSession | None = None
     sources: TTLCache = field(default_factory=lambda: TTLCache(SOURCE_TTL, 300))
     links: TTLCache = field(default_factory=lambda: TTLCache(LINK_TTL, 2000))
     upload_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(UPLOAD_SLOTS))
@@ -606,7 +607,7 @@ async def api_library(request: web.Request) -> web.Response:
     if request.get(MODE) == "ytm":
         from bot.web.ytm_api import handle_ytm_library
 
-        return await handle_ytm_library(request[YTM])
+        return await handle_ytm_library(request, request[YTM])
     ym = request[YM]
     playlists, liked = await asyncio.gather(ym.get_my_playlists(), ym.get_liked_track_ids())
     return web.json_response({
@@ -677,6 +678,7 @@ async def api_search(request: web.Request) -> web.Response:
 async def api_like(request: web.Request) -> web.Response:
     if request.get(MODE) == "ytm":
         await request[YTM].like_track(request.match_info["track_id"])
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"liked": True})
     await request[YM].like(request.match_info["track_id"])
     _ctx(request).sources.pop((_user_id(request), "likes", ""))
@@ -687,6 +689,7 @@ async def api_like(request: web.Request) -> web.Response:
 async def api_unlike(request: web.Request) -> web.Response:
     if request.get(MODE) == "ytm":
         await request[YTM].unlike_track(request.match_info["track_id"])
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"liked": False})
     await request[YM].unlike(request.match_info["track_id"])
     _ctx(request).sources.pop((_user_id(request), "likes", ""))
@@ -772,6 +775,7 @@ async def api_create_playlist(request: web.Request) -> web.Response:
         from bot.web.ytm_api import ytm_playlist_json
 
         pl = await request[YTM].create_playlist(_title(await _json_body(request)))
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response(ytm_playlist_json(pl))
     playlist = await request[YM].create_playlist(_title(await _json_body(request)))
     return web.json_response(playlist_json(playlist))
@@ -781,6 +785,7 @@ async def api_create_playlist(request: web.Request) -> web.Response:
 async def api_rename_playlist(request: web.Request) -> web.Response:
     if request.get(MODE) == "ytm":
         await request[YTM].rename_playlist(request.match_info["kind"], _title(await _json_body(request)))
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"ok": True})
     playlist = await request[YM].rename_playlist(int(request.match_info["kind"]), _title(await _json_body(request)))
     _ctx(request).invalidate(_user_id(request))
@@ -791,6 +796,7 @@ async def api_rename_playlist(request: web.Request) -> web.Response:
 async def api_delete_playlist(request: web.Request) -> web.Response:
     if request.get(MODE) == "ytm":
         await request[YTM].delete_playlist(request.match_info["kind"])
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"ok": True})
     ctx = _ctx(request)
     user_id = _user_id(request)
@@ -810,6 +816,7 @@ async def api_add_track(request: web.Request) -> web.Response:
         if not track_id:
             raise web.HTTPBadRequest(text="Не указан track_id")
         await request[YTM].add_to_playlist(request.match_info["kind"], [track_id])
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"ok": True})
     ym = request[YM]
     body = await _json_body(request)
@@ -827,6 +834,7 @@ async def api_remove_track(request: web.Request) -> web.Response:
         if not track_id or not set_video_id:
             raise web.HTTPBadRequest(text="Для удаления трека из плейлиста YTM нужны track_id и set_video_id")
         await request[YTM].remove_from_playlist(request.match_info["kind"], track_id, set_video_id)
+        _ctx(request).invalidate(_user_id(request))
         return web.json_response({"ok": True})
     track_id = request.query.get("track_id", "")
     await request[YM].remove_from_playlist(int(request.match_info["kind"]), int(request.match_info["index"]), track_id)
@@ -1191,6 +1199,8 @@ async def _startup(app: web.Application) -> None:
 async def _cleanup(app: web.Application) -> None:
     if app[CTX].http is not None:
         await app[CTX].http.close()
+    if app[CTX].ytm_http is not None:
+        await app[CTX].ytm_http.close()
 
 
 def create_app(config: Config, bot: Bot, accounts: Accounts, store: Storage, sender: TrackSender,
