@@ -167,17 +167,24 @@ class TrackSender:
                 log.info("file_id для %s устарел, скачиваю заново", cache_key)
         if msg is None:
             async with self._slots:
-                data, bitrate = await ytm.download_tagged(track, quality)
+                if hasattr(ytm, "download_fast_for_chat"):
+                    data, ext, thumb = await ytm.download_fast_for_chat(track, quality)
+                else:
+                    data, _ = await ytm.download_tagged(track, quality)
+                    ext = ".mp3"
+                    thumb = await ytm._fetch_cover(track.cover_url)
                 if len(data) > self._config.max_tg_upload:
                     raise TrackTooLargeError(
                         f"Файл {len(data) // (1024 * 1024)} МБ — больше лимита Telegram для ботов "
                         f"({self._config.max_tg_upload // (1024 * 1024)} МБ)"
                     )
-                thumb = await ytm._fetch_cover(track.cover_url)
+                fname = track.filename
+                if ext == ".m4a" and fname.endswith(".mp3"):
+                    fname = fname[:-4] + ".m4a"
                 msg = await retry_telegram(
                     lambda: self._bot.send_audio(
                         chat_id,
-                        BufferedInputFile(data, filename=track.filename),
+                        BufferedInputFile(data, filename=fname),
                         caption=caption,
                         title=track.title,
                         performer=track.artists_text,
@@ -189,7 +196,7 @@ class TrackSender:
                 )
                 if msg.audio:
                     self._store.set_file_id(-1, cache_key, quality, msg.audio.file_id)
-                log.info("Отправлен YTM-трек %s (%s kbps)", track.id, bitrate)
+                log.info("Отправлен YTM-трек %s (%s, %d КБ)", track.id, ext, len(data) // 1024)
         if self._admin is not None:
             self._admin.count(user_id, "download")
         return msg

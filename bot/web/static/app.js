@@ -3107,13 +3107,17 @@
       if (player.index >= player.queue.length - 2) waveMore();
     }
     if (player.ytmRadio && player.index >= player.queue.length - 3) ytmRadioMore();
-    // Тихо прогреваем stream URL следующего трека YTM, чтобы переключение было мгновенным
+    // Тихо прогреваем пачкой stream URL следующих треков YTM, чтобы переключение было мгновенным
     if (t.provider === 'ytm') {
-      const next = player.queue[player.index + 1];
-      if (next && next.provider === 'ytm' && next.available) {
+      const nextIds = player.queue
+        .slice(player.index + 1, player.index + 5)
+        .filter((x) => x && x.provider === 'ytm' && x.available)
+        .slice(0, 3)
+        .map((x) => x.id);
+      if (nextIds.length) {
         setTimeout(() => {
-          if (current() === t) api('/api/ytm/prefetch', { method: 'POST', body: { track_id: next.id } }).catch(() => {});
-        }, 1200);
+          if (current() === t) api('/api/ytm/prefetch', { method: 'POST', body: { track_ids: nextIds } }).catch(() => {});
+        }, 200);
       }
     }
     if ('mediaSession' in navigator) {

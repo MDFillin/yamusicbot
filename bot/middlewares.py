@@ -9,6 +9,7 @@ from typing import Any
 
 from aiogram import BaseMiddleware
 from aiogram.dispatcher.flags import get_flag
+from aiogram.filters import BaseFilter
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -54,6 +55,25 @@ def ytm_login_button() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔑 Подключить YouTube Music", callback_data=YtmAuthCb(action="menu").pack())],
         [InlineKeyboardButton(text="🎵 Переключиться на Яндекс Музыку", callback_data=ModeCb(target="ym").pack())],
     ])
+
+
+class ModeFilter(BaseFilter):
+    """Срабатывает, только когда у пользователя включён указанный режим ('ym' или 'ytm')."""
+
+    def __init__(self, target: str) -> None:
+        self.target = target
+
+    async def __call__(
+        self,
+        event: TelegramObject,
+        mode: str | None = None,
+        store: Any = None,
+        event_from_user: Any = None,
+    ) -> bool:
+        if mode is None:
+            user = event_from_user or getattr(event, "from_user", None)
+            mode = store.get_mode(user.id) if (store is not None and user is not None) else "ym"
+        return mode == self.target
 
 
 class AccountMiddleware(BaseMiddleware):
@@ -149,6 +169,9 @@ class AccessMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         user = data.get("event_from_user")
+        store = data.get("store")
+        if "mode" not in data:
+            data["mode"] = store.get_mode(user.id) if (user is not None and store is not None) else "ym"
         admin: Admin = data["admin"]
         if user is None or user.is_bot:
             return await handler(event, data)

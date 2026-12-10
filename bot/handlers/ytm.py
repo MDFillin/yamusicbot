@@ -11,9 +11,9 @@ from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, TelegramObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.admin import Admin
 from bot.audio import TrackMeta, is_audio_filename, parse_caption, prepare_for_upload
@@ -22,6 +22,7 @@ from bot.config import Config
 from bot.errors import spawn
 from bot.keyboards import app_button, fmt_duration, short, tracks_word, ytm_main_menu, ytm_track_actions
 from bot.links import parse_ytm_link
+from bot.middlewares import ModeFilter
 from bot.sender import TrackSender, TrackTooLargeError
 from bot.settings import QUALITY_LABELS, available_qualities, get_quality, set_quality
 from bot.states import YtmLogin, YtmNewPlaylist
@@ -62,16 +63,6 @@ def _ref_key(full_id: str) -> str:
 
 def _resolve_ref(ref: str) -> str:
     return _refs.get(ref, ref)
-
-
-class ModeFilter(BaseFilter):
-    """Срабатывает, только когда у пользователя включён указанный режим ('ym' или 'ytm')."""
-
-    def __init__(self, target: str) -> None:
-        self.target = target
-
-    async def __call__(self, event: TelegramObject, mode: str = "ym") -> bool:
-        return mode == self.target
 
 
 _YTM = ModeFilter("ytm")
@@ -340,6 +331,13 @@ async def ytm_cmd_login(message: Message, ytm_accounts: YtmAccounts) -> None:
     await message.answer(text, reply_markup=markup)
 
 
+@router.callback_query(MenuCb.filter(F.action == "login"), _YTM, flags=PUBLIC)
+async def ytm_on_login(call: CallbackQuery, ytm_accounts: YtmAccounts) -> None:
+    await call.answer()
+    text, markup = ytm_login_menu(ytm_accounts)
+    await call.message.answer(text, reply_markup=markup)
+
+
 @router.message(Command("logout"), _YTM, flags=PUBLIC)
 async def ytm_cmd_logout(message: Message, ytm: YouTubeMusic | None) -> None:
     if ytm is None:
@@ -352,6 +350,64 @@ async def ytm_cmd_logout(message: Message, ytm: YouTubeMusic | None) -> None:
     await message.answer(
         f"🚪 Отключить аккаунт YouTube Music <b>{html.escape(ytm.account_name or '')}</b>?",
         reply_markup=markup,
+    )
+
+
+@router.callback_query(MenuCb.filter(F.action == "logout"), _YTM, flags=PUBLIC)
+async def ytm_on_logout(call: CallbackQuery, ytm: YouTubeMusic | None) -> None:
+    await call.answer()
+    if ytm is None:
+        await call.message.answer("YouTube Music и так не подключён. Подключить: /login")
+        return
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🚪 Да, отключить", callback_data=YtmAuthCb(action="logout_ok").pack()),
+        InlineKeyboardButton(text="Отмена", callback_data=YtmAuthCb(action="logout_no").pack()),
+    ]])
+    await call.message.answer(
+        f"🚪 Отключить аккаунт YouTube Music <b>{html.escape(ytm.account_name or '')}</b>?",
+        reply_markup=markup,
+    )
+
+
+def _ytm_only_ym_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎵 Переключиться на Яндекс Музыку", callback_data=ModeCb(target="ym").pack()),
+    ]])
+
+
+@router.message(Command("stats"), _YTM, flags=PUBLIC)
+@router.message(Command("merge"), _YTM, flags=PUBLIC)
+@router.message(Command("shared"), _YTM, flags=PUBLIC)
+async def ytm_ym_only_cmd(message: Message) -> None:
+    await message.answer(
+        "ℹ️ Эта функция пока доступна только в режиме <b>Яндекс Музыки</b>.\nПереключить режим: /mode",
+        reply_markup=_ytm_only_ym_markup(),
+    )
+
+
+@router.callback_query(MenuCb.filter(F.action == "stats"), _YTM, flags=PUBLIC)
+async def ytm_ym_only_stats(call: CallbackQuery) -> None:
+    await call.answer()
+    await call.message.answer(
+        "📊 Статистика прослушиваний сейчас работает только в режиме <b>Яндекс Музыки</b>.\nПереключить: /mode",
+        reply_markup=_ytm_only_ym_markup(),
+    )
+
+
+@router.message(Command("target"), _YTM)
+async def ytm_cmd_target(message: Message) -> None:
+    await message.answer(
+        "⬆️ В YouTube Music загруженные вами файлы всегда попадают в раздел <b>«Загруженные треки»</b> "
+        "(открывается в «Медиатеке»)."
+    )
+
+
+@router.callback_query(MenuCb.filter(F.action == "target"), _YTM)
+async def ytm_menu_target(call: CallbackQuery) -> None:
+    await call.answer()
+    await call.message.answer(
+        "⬆️ В YouTube Music загруженные вами файлы всегда попадают в раздел <b>«Загруженные треки»</b> "
+        "(открывается в «Медиатеке»)."
     )
 
 
@@ -608,7 +664,7 @@ async def ytm_dl_track(call: CallbackQuery, callback_data: YtmTrackCb, ytm: YouT
     status = await call.message.answer(f"⏳ Скачиваю «{html.escape(track.title)}»…")
     try:
         await sender.send_ytm(call.message.chat.id, track, ytm, user_id=call.from_user.id)
-    except (YtmUnavailableError, TrackTooLargeError) as e:
+    except (YtmUnavailableError, YtmError, TrackTooLargeError) as e:
         await call.message.answer(f"⚠️ {html.escape(str(e))}")
     finally:
         try:
@@ -720,7 +776,7 @@ async def ytm_upload_audio(
 
 # ---------- ссылки и текстовый поиск в режиме YouTube Music ----------
 
-@router.message(F.text, ~F.text.startswith("/"), _YTM)
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"), _YTM)
 async def ytm_search_or_link(message: Message, ytm: YouTubeMusic, sender: TrackSender) -> None:
     text = (message.text or "").strip()
     if not text:
@@ -734,7 +790,7 @@ async def ytm_search_or_link(message: Message, ytm: YouTubeMusic, sender: TrackS
             status = await message.answer(f"⏳ Скачиваю «{html.escape(track.title)}»…")
             try:
                 await sender.send_ytm(message.chat.id, track, ytm, user_id=message.from_user.id)
-            except (YtmUnavailableError, TrackTooLargeError) as e:
+            except (YtmUnavailableError, YtmError, TrackTooLargeError) as e:
                 await message.answer(f"⚠️ {html.escape(str(e))}")
             finally:
                 try:

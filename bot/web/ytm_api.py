@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from typing import Any
 from urllib.parse import quote
 
@@ -186,22 +187,28 @@ async def api_ytm_delete_upload(request: web.Request) -> web.Response:
 
 @routes.post("/api/ytm/prefetch")
 async def api_ytm_prefetch(request: web.Request) -> web.Response:
-    """Тихо прогревает stream URL следующего трека, чтобы переключение было мгновенным."""
+    """Тихо прогревает stream URL следующих треков за один проход Deno, чтобы переключение было мгновенным."""
     from bot.web.app import CTX, USER, YTM, _json_body
 
     ytm = request.get(YTM)
     if ytm is None:
         return web.json_response({"ok": False})
     body = await _json_body(request)
-    track_id = str(body.get("track_id") or "").strip()
-    if not track_id or len(track_id) > 32:
+    raw_ids = body.get("track_ids")
+    ids: list[str] = []
+    if isinstance(raw_ids, list):
+        ids = [str(x).strip() for x in raw_ids if isinstance(x, str) and 0 < len(x.strip()) <= 32][:4]
+    elif raw_one := str(body.get("track_id") or "").strip():
+        if len(raw_one) <= 32:
+            ids = [raw_one]
+    if not ids:
         return web.json_response({"ok": False})
     ctx = request.app[CTX]
     quality = get_quality(ctx.store, ctx.config, request[USER].id, "stream")
 
     async def _warm() -> None:
         try:
-            await ytm.get_stream_url(track_id, quality)
+            await ytm.prefetch_streams(ids, quality)
         except Exception:
             pass
 
@@ -539,7 +546,10 @@ async def media_ytm_stream(request: web.Request) -> web.StreamResponse:
     range_hdr = request.headers.get("Range")
 
     if ctx.ytm_http is None or ctx.ytm_http.closed:
-        ctx.ytm_http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60))
+        ctx.ytm_http = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(family=socket.AF_INET, limit=32),
+            timeout=aiohttp.ClientTimeout(total=None, sock_read=60),
+        )
 
     upstream = None
     ctype = "audio/mp4"

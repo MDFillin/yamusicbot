@@ -516,3 +516,110 @@ async def test_ytm_mixes_radio_and_lyrics() -> None:
 
     plain = await ytm.get_plain_lyrics("dQw4w9WgXcQ")
     assert plain is not None and plain[1] == "TestYTM"
+
+
+@pytest.mark.asyncio
+async def test_ytm_bot_router_guards_and_fast_chat_download(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from aiogram.types import Update
+
+    from bot.callbacks import MenuCb, TrackCb
+    from bot.main import build_dispatcher
+    from bot.ytm import YtmTrack
+
+    store = Storage(tmp_path / "bot.db")
+    config = Config(bot_token=TOKEN, data_dir=tmp_path)
+    bot = Bot(TOKEN)
+    sent_texts: list[str] = []
+    cb_answers: list[str] = []
+
+    async def fake_call(_bot: Any, method: Any, *_args: Any, **_kwargs: Any) -> Any:
+        name = type(method).__name__
+        if name == "SendMessage":
+            sent_texts.append(method.text)
+            return AsyncMock()
+        if name == "AnswerCallbackQuery":
+            cb_answers.append(method.text or "")
+            return True
+        return AsyncMock()
+
+    bot.session.make_request = AsyncMock(side_effect=fake_call)  # type: ignore[method-assign]
+    accounts = Accounts(store)
+    raw = FakeYTMusicRaw()
+    ytm_acc = YtmAccounts(store, factory=lambda auth_type, creds: YouTubeMusic(auth_type, creds, ytmusic_client=raw))
+    store.set_mode(USER_ID, "ytm")
+    store.set_ytm_account(USER_ID, "browser", {"cookie": "SAPISID=ok"}, "Andrey YT")
+    dp = build_dispatcher(config, bot, accounts, store, ytm_accounts=ytm_acc)
+    try:
+        user_json = {"id": USER_ID, "is_bot": False, "first_name": "Andrey"}
+        chat_json = {"id": USER_ID, "type": "private"}
+
+        # 1. Текстовый поиск в YTM не падает в browse.on_text (раньше код c65ffd)
+        upd_text = Update.model_validate({
+            "update_id": 1,
+            "message": {"message_id": 10, "date": 1700000000, "chat": chat_json, "from": user_json, "text": "rick"},
+        })
+        await dp.feed_update(bot, upd_text)
+        assert any("Поиск: rick" in t for t in sent_texts)
+
+        # 2. Нажатие «Настройки/Аккаунт» в YTM не падает в account.on_account (раньше 5d8d21/374b11)
+        upd_acc = Update.model_validate({
+            "update_id": 2,
+            "callback_query": {
+                "id": "cb1",
+                "from": user_json,
+                "chat_instance": "ci1",
+                "data": MenuCb(action="account").pack(),
+                "message": {"message_id": 11, "date": 1700000000, "chat": chat_json, "text": "m"},
+            },
+        })
+        await dp.feed_update(bot, upd_acc)
+        assert any("YouTube Music" in t for t in sent_texts)
+
+        # 3. Нажатие «Мне нравится» в YTM не падает в common.menu_likes (раньше fc08e7)
+        upd_likes = Update.model_validate({
+            "update_id": 3,
+            "callback_query": {
+                "id": "cb2",
+                "from": user_json,
+                "chat_instance": "ci1",
+                "data": MenuCb(action="likes").pack(),
+                "message": {"message_id": 12, "date": 1700000000, "chat": chat_json, "text": "m"},
+            },
+        })
+        await dp.feed_update(bot, upd_likes)
+        assert any("Мне нравится" in t for t in sent_texts)
+
+        # 4. Старая Яндексовая кнопка трека в режиме YTM мягко уходит в stale, а не падает
+        upd_old = Update.model_validate({
+            "update_id": 4,
+            "callback_query": {
+                "id": "cb3",
+                "from": user_json,
+                "chat_instance": "ci1",
+                "data": TrackCb(action="dl", track="12345").pack(),
+                "message": {"message_id": 13, "date": 1700000000, "chat": chat_json, "text": "m"},
+            },
+        })
+        await dp.feed_update(bot, upd_old)
+        assert any("устарела" in a.lower() for a in cb_answers)
+
+        # 5. download_fast_for_chat возвращает .m4a при mp4-потоке без перекодирования
+        ytm = await ytm_acc.get(USER_ID)
+        assert ytm is not None
+        ytm._download_raw_audio = AsyncMock(  # type: ignore[method-assign]
+            return_value=(b"\x00\x00\x00\x18ftypM4A ", ".m4a", "audio/mp4"),
+        )
+        ytm._fetch_cover = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        tr = YtmTrack(id="v1", title="Song", artists=("Artist",))
+        data, ext, _ = await ytm.download_fast_for_chat(tr, 320)
+        assert ext == ".m4a" and data.startswith(b"\x00\x00\x00\x18ftyp")
+    finally:
+        # Освобождаем глобальные синглтоны-роутеры для следующих тестов (test_bot_flow)
+        for root_r in dp.sub_routers:
+            for sub in root_r.sub_routers:
+                sub._parent_router = None
+        await ytm_acc.close()
+        await bot.session.close()
+        store.close()

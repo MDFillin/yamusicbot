@@ -12,13 +12,14 @@ from bot.callbacks import MenuCb, NoopCb
 from bot.config import Config
 from bot.handlers.browse import playlists_text, show_source, target_prompt
 from bot.keyboards import app_button, main_menu, welcome_menu
-from bot.middlewares import YANDEX_PROBLEM, login_button
+from bot.middlewares import YANDEX_PROBLEM, ModeFilter, login_button
 from bot.sender import TrackSender
 from bot.storage import Storage
 from bot.ym import YandexMusic, track_title
 
 router = Router(name="common")
 PUBLIC = {"public": True}  # обработчик работает и без подключённой Яндекс Музыки
+_YM = ModeFilter("ym")
 
 CREDIT = "<i>all rights reserved by @kpenkuu4au ❤️</i>"
 
@@ -176,20 +177,20 @@ async def cancel(message: Message, state: FSMContext) -> None:
 
 # ---------- кнопки главного меню ----------
 
-@router.callback_query(MenuCb.filter(F.action == "likes"))
+@router.callback_query(MenuCb.filter(F.action == "likes"), _YM)
 async def menu_likes(call: CallbackQuery, ym: YandexMusic) -> None:
     await call.answer()
     await show_source(call.message, ym, "likes")
 
 
-@router.callback_query(MenuCb.filter(F.action == "playlists"))
+@router.callback_query(MenuCb.filter(F.action == "playlists"), _YM)
 async def menu_playlists(call: CallbackQuery, ym: YandexMusic) -> None:
     await call.answer()
     text, markup = await playlists_text(ym)
     await call.message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(MenuCb.filter(F.action == "target"))
+@router.callback_query(MenuCb.filter(F.action == "target"), _YM)
 async def menu_target(call: CallbackQuery, ym: YandexMusic, store: Storage) -> None:
     await call.answer()
     text, markup = await target_prompt(ym, store, call.from_user.id)

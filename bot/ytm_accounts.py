@@ -240,11 +240,15 @@ class YtmAccounts:
         return self.client(user_id)
 
     async def reset(self, user_id: int) -> None:
-        self._clients.pop(user_id, None)
+        ytm = self._clients.pop(user_id, None)
+        if ytm is not None and hasattr(ytm, "close"):
+            await ytm.close()
 
     async def logout(self, user_id: int) -> bool:
         self.cancel_login(user_id)
-        self._clients.pop(user_id, None)
+        ytm = self._clients.pop(user_id, None)
+        if ytm is not None and hasattr(ytm, "close"):
+            await ytm.close()
         return self._store.delete_ytm_account(user_id)
 
     # ---------- вход через браузер (cookie / cURL) ----------
@@ -372,4 +376,7 @@ class YtmAccounts:
     async def close(self) -> None:
         for uid in list(self._logins):
             self.cancel_login(uid)
+        for ytm in list(self._clients.values()):
+            if hasattr(ytm, "close"):
+                await ytm.close()
         self._clients.clear()

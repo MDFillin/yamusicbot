@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import shutil
+import socket
+import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,12 +22,12 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import aiohttp
 import requests
 
-from bot.audio import convert_to_mp3, ffmpeg_available, safe_filename, tag_mp3
+from bot.audio import convert_to_mp3, ffmpeg_available, remux_and_tag_m4a, safe_filename, tag_mp3
 
 log = logging.getLogger(__name__)
 
 YTM_STREAM_TTL = 1800  # сек: прямые ссылки YouTube живут ~4–6 часов, кэшируем на 30 мин
-YTM_MAX_CONCURRENT = 4
+YTM_MAX_CONCURRENT = 6
 YTM_UNREACHABLE = (
     "Сервер бота сейчас не может связаться с YouTube Music — он не отвечает. "
     "Обычно это временно; попробуйте через минуту."
@@ -308,6 +314,154 @@ def _is_network_exception(exc: BaseException) -> bool:
     return isinstance(exc, (requests.RequestException, aiohttp.ClientError, TimeoutError, OSError))
 
 
+class _PersistentJsSolver:
+    """Долгоживущий Deno-процесс для мгновенного решения YouTube N/SIG с кэшем preprocessed player.js в V8."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._loaded_urls: set[str] = set()
+        self._script_path: str | None = None
+
+    def _ensure_script(self) -> str | None:
+        if self._script_path and Path(self._script_path).exists():
+            return self._script_path
+        if not shutil.which("deno"):
+            return None
+        try:
+            import yt_dlp_ejs.yt.solver
+            lib_code = yt_dlp_ejs.yt.solver.lib()
+            core_code = yt_dlp_ejs.yt.solver.core()
+        except Exception:
+            return None
+        code = (
+            f"{lib_code}\n"
+            "function require(name) {\n"
+            "  const res = (lib?.lib ?? lib)[name];\n"
+            "  if (!res) throw 'Missing lib: ' + name;\n"
+            "  return res;\n"
+            "}\n"
+            "if (typeof structuredClone !== 'function') {\n"
+            "  function structuredClone(x) { return JSON.parse(JSON.stringify(x)); }\n"
+            "}\n"
+            f"{core_code}\n"
+            "const cached = new Map();\n"
+            "const dec = new TextDecoder();\n"
+            "const enc = new TextEncoder();\n"
+            "let buf = '';\n"
+            "for await (const chunk of Deno.stdin.readable) {\n"
+            "  buf += dec.decode(chunk, { stream: true });\n"
+            "  let nl;\n"
+            "  while ((nl = buf.indexOf('\\n')) >= 0) {\n"
+            "    const line = buf.slice(0, nl).trim();\n"
+            "    buf = buf.slice(nl + 1);\n"
+            "    if (!line) continue;\n"
+            "    try {\n"
+            "      const msg = JSON.parse(line);\n"
+            "      let pre = cached.get(msg.player_url);\n"
+            "      const payload = pre\n"
+            "        ? { type: 'preprocessed', preprocessed_player: pre, requests: msg.requests }\n"
+            "        : { type: 'player', player: msg.player, requests: msg.requests, output_preprocessed: true };\n"
+            "      const out = jsc.default(payload);\n"
+            "      if (!pre && out.preprocessed_player) {\n"
+            "        if (cached.size >= 4) cached.clear();\n"
+            "        cached.set(msg.player_url, out.preprocessed_player);\n"
+            "        delete out.preprocessed_player;\n"
+            "      }\n"
+            "      await Deno.stdout.write(enc.encode(JSON.stringify(out) + '\\n'));\n"
+            "    } catch (e) {\n"
+            "      await Deno.stdout.write(enc.encode(JSON.stringify({ type: 'error', error: String(e) }) + '\\n'));\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        fd, path = tempfile.mkstemp(prefix="yt_solver_", suffix=".mjs")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(code)
+        self._script_path = path
+        return path
+
+    def _reset(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=1)
+            except Exception:
+                pass
+            self._proc = None
+        self._loaded_urls.clear()
+
+    def _query(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        script = self._ensure_script()
+        if not script:
+            return None
+        if self._proc is None or self._proc.poll() is not None:
+            self._reset()
+            self._proc = subprocess.Popen(
+                ["deno", "run", "--no-prompt", "--no-remote", "--no-npm", script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+            )
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        self._proc.stdin.flush()
+        raw_line = self._proc.stdout.readline()
+        if not raw_line:
+            self._reset()
+            return None
+        return json.loads(raw_line)
+
+    def solve_challenges(
+        self,
+        player_url: str,
+        get_player_js: Any,
+        n_values: list[str],
+        s_values: list[str],
+    ) -> tuple[dict[str, str], dict[str, str]] | None:
+        if not n_values and not s_values:
+            return {}, {}
+        reqs: list[dict[str, Any]] = []
+        if n_values:
+            reqs.append({"type": "n", "challenges": list(dict.fromkeys(n_values))})
+        if s_values:
+            reqs.append({"type": "sig", "challenges": list(dict.fromkeys(s_values))})
+        with self._lock:
+            for attempt in range(2):
+                payload: dict[str, Any] = {"player_url": player_url, "requests": reqs}
+                if player_url not in self._loaded_urls or attempt > 0:
+                    code = get_player_js()
+                    if not code:
+                        return None
+                    payload["player"] = code
+                try:
+                    out = self._query(payload)
+                except Exception as e:
+                    log.debug("Persistent deno solver error: %s", e)
+                    self._reset()
+                    continue
+                if not isinstance(out, dict) or out.get("type") == "error":
+                    self._reset()
+                    continue
+                self._loaded_urls.add(player_url)
+                n_map: dict[str, str] = {}
+                s_map: dict[str, str] = {}
+                for req, resp in zip(reqs, out.get("responses") or [], strict=False):
+                    if resp.get("type") != "result" or not isinstance(resp.get("data"), dict):
+                        continue
+                    target = n_map if req["type"] == "n" else s_map
+                    for k, v in resp["data"].items():
+                        if isinstance(v, str) and v:
+                            target[k] = v
+                return n_map, s_map
+        return None
+
+
+_js_solver = _PersistentJsSolver()
+
+
 class YouTubeMusic:
     """Асинхронная обёртка над ytmusicapi + yt-dlp для одного пользователя."""
 
@@ -334,8 +488,32 @@ class YouTubeMusic:
         self._sem = asyncio.Semaphore(YTM_MAX_CONCURRENT)
         self._stream_cache: dict[tuple[str, int], tuple[float, str, str, dict[str, str]]] = {}
         self._pot_cache: dict[str, tuple[float, str]] = {}
-        self._player_js_cache: tuple[float, str, int | None] | None = None
+        self._player_js_cache: tuple[float, str, int | None, str | None] | None = None
+        self._track_cache: dict[str, YtmTrack] = {}
+        self._cover_cache: dict[str, bytes] = {}
+        self._http: aiohttp.ClientSession | None = None
         self.account_name: str | None = None
+
+    def _get_http(self) -> aiohttp.ClientSession:
+        if self._http is None or self._http.closed:
+            connector = aiohttp.TCPConnector(family=socket.AF_INET, limit=24)
+            self._http = aiohttp.ClientSession(
+                connector=connector,
+                timeout=aiohttp.ClientTimeout(total=120, sock_read=30),
+            )
+        return self._http
+
+    async def close(self) -> None:
+        if self._http is not None and not self._http.closed:
+            await self._http.close()
+        self._http = None
+
+    def _remember_tracks(self, tracks: list[YtmTrack]) -> list[YtmTrack]:
+        if len(self._track_cache) > 2000:
+            self._track_cache.clear()
+        for t in tracks:
+            self._track_cache[t.id] = t
+        return tracks
 
     @property
     def can_upload(self) -> bool:
@@ -407,10 +585,12 @@ class YouTubeMusic:
     async def liked_tracks_info(self, limit: int | None = 100) -> tuple[int, list[YtmTrack]]:
         """Возвращает (настоящее общее число лайков из trackCount, загруженные треки)."""
         data = await self._call("get_liked_songs", limit=limit) or {}
-        tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        tracks = self._remember_tracks(
+            [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        )
         raw_total = data.get("trackCount")
         total = int(raw_total) if isinstance(raw_total, int) and raw_total > 0 else len(tracks)
-        return max(total, len(tracks)), tracks
+        return max(total, len(tracks)), self._remember_tracks(tracks)
 
     async def liked_tracks(self, limit: int | None = 200) -> list[YtmTrack]:
         _, tracks = await self.liked_tracks_info(limit=limit)
@@ -436,7 +616,7 @@ class YouTubeMusic:
         except YtmError as e:
             log.debug("Не удалось получить загруженные треки YTM: %s", e)
             return []
-        return [t for item in items if (t := _parse_track(item, is_upload=True)) is not None]
+        return self._remember_tracks([t for item in items if (t := _parse_track(item, is_upload=True)) is not None])
 
     async def playlist_tracks(self, playlist_id: str, limit: int | None = 500) -> tuple[YtmPlaylist, list[YtmTrack]]:
         pid = _clean_playlist_id(playlist_id)
@@ -456,7 +636,9 @@ class YouTubeMusic:
             watch = await self._call("get_watch_playlist", playlistId=pid, limit=limit or 50) or {}
             if isinstance(watch, dict) and watch.get("tracks"):
                 data = watch
-        tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        tracks = self._remember_tracks(
+            [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        )
         author = data.get("author")
         owner = author.get("name") if isinstance(author, dict) else (str(author) if author else None)
         raw_total = data.get("trackCount")
@@ -468,7 +650,7 @@ class YouTubeMusic:
             cover_url=_best_thumb(data.get("thumbnails")),
             owner=owner,
         )
-        return pl, tracks
+        return pl, self._remember_tracks(tracks)
 
     async def album_tracks(self, browse_id: str) -> tuple[YtmAlbum, list[YtmTrack]]:
         if not browse_id.startswith("MPREb_"):
@@ -504,7 +686,7 @@ class YouTubeMusic:
             if updates:
                 t = YtmTrack(**{**t.__dict__, **updates})
             tracks.append(t)
-        return album, tracks
+        return album, self._remember_tracks(tracks)
 
     async def artist_full(
         self, channel_id: str, limit: int | None = 100,
@@ -555,6 +737,8 @@ class YouTubeMusic:
         return artist, tracks
 
     async def get_track(self, video_id: str) -> YtmTrack | None:
+        if cached := self._track_cache.get(video_id):
+            return cached
         data = await self._call("get_song", video_id)
         if not isinstance(data, dict):
             return None
@@ -563,7 +747,7 @@ class YouTubeMusic:
             return None
         thumbs = (details.get("thumbnail") or {}).get("thumbnails")
         author = details.get("author")
-        return YtmTrack(
+        tr = YtmTrack(
             id=str(details["videoId"]),
             title=str(details.get("title") or "Без названия"),
             artists=(str(author),) if author else (),
@@ -571,6 +755,8 @@ class YouTubeMusic:
             cover_url=_best_thumb(thumbs),
             available=(data.get("playabilityStatus") or {}).get("status", "OK") == "OK",
         )
+        self._remember_tracks([tr])
+        return tr
 
     async def search_kind(self, query: str, kind: str = "track", limit: int = 25) -> list[Any]:
         """Быстрый поиск только одного типа (1 запрос к YouTube вместо 4)."""
@@ -586,7 +772,7 @@ class YouTubeMusic:
         raw = await self._call("search", q, filter=yt_filter, limit=limit)
         items = raw if isinstance(raw, list) else []
         if kind == "track":
-            return [t for item in items if (t := _parse_track(item)) is not None]
+            return self._remember_tracks([t for item in items if (t := _parse_track(item)) is not None])
         if kind == "album":
             return [a for item in items if (a := _parse_album(item)) is not None]
         if kind == "artist":
@@ -612,7 +798,7 @@ class YouTubeMusic:
         albums_list = albums_raw if isinstance(albums_raw, list) else []
         artists_list = artists_raw if isinstance(artists_raw, list) else []
         playlists_list = playlists_raw if isinstance(playlists_raw, list) else []
-        tracks = [t for item in songs_list if (t := _parse_track(item)) is not None]
+        tracks = self._remember_tracks([t for item in songs_list if (t := _parse_track(item)) is not None])
         albums = [a for item in albums_list if (a := _parse_album(item)) is not None]
         artists = [a for item in artists_list if (a := _parse_artist(item)) is not None]
         playlists = [p for item in playlists_list if (p := _parse_playlist(item)) is not None]
@@ -674,7 +860,9 @@ class YouTubeMusic:
         data = await self._call("get_watch_playlist", **kwargs) or {}
         if not isinstance(data, dict):
             return None, [], None
-        tracks = [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        tracks = self._remember_tracks(
+            [t for item in (data.get("tracks") or []) if (t := _parse_track(item)) is not None]
+        )
         raw_pl = data.get("playlistId")
         out_pl = str(raw_pl) if isinstance(raw_pl, str) and raw_pl else None
         raw_lyr = data.get("lyrics")
@@ -823,10 +1011,10 @@ class YouTubeMusic:
             log.debug("POT provider %s error: %s", self._pot_url, e)
         return None
 
-    def _get_player_js_info(self, client: Any) -> tuple[str | None, int | None]:
+    def _get_player_js_info(self, client: Any) -> tuple[str | None, int | None, str | None]:
         now = time.monotonic()
         if self._player_js_cache and self._player_js_cache[0] > now:
-            return self._player_js_cache[1], self._player_js_cache[2]
+            return self._player_js_cache[1], self._player_js_cache[2], self._player_js_cache[3]
         ua = (getattr(client, "headers", None) or {}).get("user-agent") or "Mozilla/5.0"
         proxies = {"http": self._proxy, "https": self._proxy} if self._proxy else None
         resp = requests.get("https://music.youtube.com/", headers={"User-Agent": ua}, proxies=proxies, timeout=10)
@@ -834,40 +1022,27 @@ class YouTubeMusic:
             r'(/s/player/[a-zA-Z0-9_-]+/[^"\\]+base\.js)', resp.text,
         )
         if not m:
-            return None, None
+            return None, None, None
         pjs = m.group(1)
         if pjs.startswith("/"):
             pjs = "https://music.youtube.com" + pjs
         sts: int | None = None
+        js_text: str | None = None
         try:
             js_resp = requests.get(pjs, headers={"User-Agent": ua}, proxies=proxies, timeout=15)
-            m_sts = re.search(r"signatureTimestamp\s*:\s*(\d+)", js_resp.text)
+            js_text = js_resp.text
+            m_sts = re.search(r"signatureTimestamp\s*:\s*(\d+)", js_text)
             if m_sts:
                 sts = int(m_sts.group(1))
         except Exception as e:
             log.debug("Не удалось получить signatureTimestamp из %s: %s", pjs, e)
-        self._player_js_cache = (now + 6 * 3600, pjs, sts)
-        return pjs, sts
+        self._player_js_cache = (now + 6 * 3600, pjs, sts, js_text)
+        return pjs, sts, js_text
 
     def _get_player_js_url(self, client: Any) -> str | None:
         return self._get_player_js_info(client)[0]
 
-    def _resolve_ugc_sync(self, video_id: str, quality: int) -> tuple[str, str, dict[str, str]] | None:
-        """Достаёт поток для приватных загруженных треков (UGC) через get_song(sts) + N/SIG + PO Token."""
-        import yt_dlp
-        from yt_dlp.extractor.youtube import YoutubeIE, jsc
-        from yt_dlp.extractor.youtube.jsc.provider import (
-            JsChallengeRequest,
-            JsChallengeType,
-            NChallengeInput,
-            SigChallengeInput,
-        )
-
-        client = self._ensure_client()
-        pjs, sts = self._get_player_js_info(client)
-        song = client.get_song(video_id, signatureTimestamp=sts) if sts else client.get_song(video_id)
-        if not isinstance(song, dict):
-            return None
+    def _pick_audio_format(self, song: dict[str, Any], quality: int) -> dict[str, Any] | None:
         af = (song.get("streamingData") or {}).get("adaptiveFormats") or []
         audio_fmts = [
             f
@@ -881,63 +1056,127 @@ class YouTubeMusic:
         pool = mp4_fmts or audio_fmts
         if quality <= 128:
             low = [f for f in pool if int(f.get("bitrate") or 0) <= 160_000]
-            chosen = max(low or pool, key=lambda f: int(f.get("bitrate") or 0))
-        else:
-            chosen = max(pool, key=lambda f: int(f.get("bitrate") or 0))
+            return max(low or pool, key=lambda f: int(f.get("bitrate") or 0))
+        return max(pool, key=lambda f: int(f.get("bitrate") or 0))
 
+    @staticmethod
+    def _extract_cipher_parts(chosen: dict[str, Any]) -> tuple[str, str | None, str, str, str | None]:
         direct = chosen.get("url")
         s_param: str | None = None
         sp_param = "sig"
         if not direct:
             sc = chosen.get("signatureCipher") or chosen.get("cipher")
             if not sc:
-                return None
+                return "", None, sp_param, "audio/mp4", None
             sc_qs = parse_qs(str(sc), keep_blank_values=True)
             direct = (sc_qs.get("url") or [""])[0]
             s_param = (sc_qs.get("s") or [None])[0]
             sp_param = (sc_qs.get("sp") or ["sig"])[0]
-            if not direct:
-                return None
-
         mime = (chosen.get("mimeType") or "audio/mp4").split(";", 1)[0].strip()
-        parsed = urlparse(str(direct))
-        qs = parse_qs(parsed.query, keep_blank_values=True)
+        qs = parse_qs(urlparse(str(direct)).query, keep_blank_values=True)
         n_val = (qs.get("n") or [None])[0]
+        return str(direct), s_param, sp_param, mime, n_val
 
-        if pjs and (n_val or s_param):
-            reqs: list[JsChallengeRequest] = []
+    def _solve_with_ytdlp_fallback(
+        self, pjs: str, n_values: list[str], s_values: list[str],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        import yt_dlp
+        from yt_dlp.extractor.youtube import YoutubeIE, jsc
+        from yt_dlp.extractor.youtube.jsc._builtin.deno import DenoJCP
+        from yt_dlp.extractor.youtube.jsc.provider import (
+            JsChallengeRequest,
+            JsChallengeType,
+            NChallengeInput,
+            SigChallengeInput,
+        )
+
+        DenoJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+        reqs: list[JsChallengeRequest] = []
+        if n_values:
+            reqs.append(JsChallengeRequest(JsChallengeType.N, NChallengeInput(pjs, n_values)))
+        if s_values:
+            reqs.append(JsChallengeRequest(JsChallengeType.SIG, SigChallengeInput(pjs, s_values)))
+        n_map: dict[str, str] = {}
+        s_map: dict[str, str] = {}
+        if not reqs:
+            return n_map, s_map
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "js_runtimes": {"deno": {}, "node": {}},
+        }
+        if self._proxy:
+            ydl_opts["proxy"] = self._proxy
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ie = YoutubeIE(ydl)
+            director = jsc._director.initialize_jsc_director(ie)
+            for item in director.bulk_solve(reqs):
+                req_obj = item[0] if isinstance(item, tuple) and len(item) >= 2 else None
+                resp = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                inner = getattr(resp, "response", resp)
+                out = getattr(inner, "output", None)
+                results = getattr(out, "results", None)
+                if not isinstance(results, dict):
+                    continue
+                rtype = getattr(req_obj, "type", None) or getattr(inner, "type", None)
+                target = n_map if rtype == JsChallengeType.N else s_map
+                for k, v in results.items():
+                    if isinstance(v, str) and v:
+                        target[k] = v
+        return n_map, s_map
+
+    def _resolve_fast_batch_sync(
+        self, video_ids: list[str], quality: int,
+    ) -> dict[str, tuple[str, str, dict[str, str]]]:
+        """Быстрое пачечное получение прямых потоков через get_song(sts) + постоянный Deno solver + PO Token."""
+        client = self._ensure_client()
+        pjs, sts, js_text = self._get_player_js_info(client)
+
+        def _fetch_song(vid: str) -> tuple[str, Any]:
+            try:
+                return vid, (client.get_song(vid, signatureTimestamp=sts) if sts else client.get_song(vid))
+            except Exception as e:
+                log.debug("get_song failed for %s: %s", vid, e)
+                return vid, None
+
+        if len(video_ids) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(video_ids))) as pool:
+                songs = dict(pool.map(_fetch_song, video_ids))
+        else:
+            songs = dict([_fetch_song(video_ids[0])]) if video_ids else {}
+
+        pending: list[tuple[str, str, str | None, str, str, str | None]] = []
+        n_values: list[str] = []
+        s_values: list[str] = []
+        for vid in video_ids:
+            song = songs.get(vid)
+            if not isinstance(song, dict):
+                continue
+            chosen = self._pick_audio_format(song, quality)
+            if not chosen:
+                continue
+            direct, s_param, sp_param, mime, n_val = self._extract_cipher_parts(chosen)
+            if not direct:
+                continue
+            pending.append((vid, direct, s_param, sp_param, mime, n_val))
             if n_val:
-                reqs.append(JsChallengeRequest(JsChallengeType.N, NChallengeInput(pjs, [n_val])))
+                n_values.append(n_val)
             if s_param:
-                reqs.append(JsChallengeRequest(JsChallengeType.SIG, SigChallengeInput(pjs, [s_param])))
-            ydl_opts: dict[str, Any] = {
-                "quiet": True,
-                "no_warnings": True,
-                "js_runtimes": {"deno": {}, "node": {}},
-            }
-            if self._proxy:
-                ydl_opts["proxy"] = self._proxy
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ie = YoutubeIE(ydl)
-                director = jsc._director.initialize_jsc_director(ie)
-                for item in director.bulk_solve(reqs):
-                    req_obj = item[0] if isinstance(item, tuple) and len(item) >= 2 else None
-                    resp = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
-                    inner = getattr(resp, "response", resp)
-                    out = getattr(inner, "output", None)
-                    results = getattr(out, "results", None)
-                    if not isinstance(results, dict):
-                        continue
-                    rtype = getattr(req_obj, "type", None) or getattr(inner, "type", None)
-                    if rtype == JsChallengeType.N and n_val and results.get(n_val):
-                        qs["n"] = [str(results[n_val])]
-                    elif rtype == JsChallengeType.SIG and s_param and results.get(s_param):
-                        qs[sp_param] = [str(results[s_param])]
+                s_values.append(s_param)
 
-        pot = self._fetch_pot_sync(video_id) or self._fetch_pot_sync()
-        if pot:
-            qs["pot"] = [pot]
-        direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+        if not pending:
+            return {}
+
+        n_map: dict[str, str] = {}
+        s_map: dict[str, str] = {}
+        if pjs and (n_values or s_values):
+            solved = _js_solver.solve_challenges(
+                pjs, lambda: js_text or self._get_player_js_info(client)[2], n_values, s_values,
+            )
+            if solved is not None:
+                n_map, s_map = solved
+            else:
+                n_map, s_map = self._solve_with_ytdlp_fallback(pjs, n_values, s_values)
 
         ua = (getattr(client, "headers", None) or {}).get("user-agent") or "Mozilla/5.0"
         hdrs = {
@@ -945,7 +1184,38 @@ class YouTubeMusic:
             "Origin": "https://music.youtube.com",
             "Referer": "https://music.youtube.com/",
         }
-        return direct, mime, hdrs
+        out: dict[str, tuple[str, str, dict[str, str]]] = {}
+        for vid, direct, s_param, sp_param, mime, n_val in pending:
+            parsed = urlparse(direct)
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            if n_val and n_map.get(n_val):
+                qs["n"] = [n_map[n_val]]
+            if s_param and s_map.get(s_param):
+                qs[sp_param] = [s_map[s_param]]
+            pot = self._fetch_pot_sync(vid) or self._fetch_pot_sync()
+            if pot:
+                qs["pot"] = [pot]
+            final_url = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+            out[vid] = (final_url, mime, dict(hdrs))
+        return out
+
+    def _resolve_ugc_sync(self, video_id: str, quality: int) -> tuple[str, str, dict[str, str]] | None:
+        return self._resolve_fast_batch_sync([video_id], quality).get(video_id)
+
+    async def prefetch_streams(self, video_ids: list[str], quality: int = 320) -> None:
+        """Фоново прогревает прямые ссылки сразу для нескольких треков за один проход Deno."""
+        now = time.monotonic()
+        missing = [
+            vid for vid in dict.fromkeys(video_ids)
+            if vid and ((vid, quality) not in self._stream_cache or self._stream_cache[(vid, quality)][0] <= now)
+        ][:3]
+        if not missing:
+            return
+        async with self._sem:
+            resolved = await asyncio.to_thread(self._resolve_fast_batch_sync, missing, quality)
+        exp = time.monotonic() + YTM_STREAM_TTL
+        for vid, tup in resolved.items():
+            self._stream_cache[(vid, quality)] = (exp, *tup)
 
     async def get_stream_url(
         self, video_id: str, quality: int = 320, *, fresh: bool = False, is_upload: bool = False,
@@ -960,20 +1230,23 @@ class YouTubeMusic:
         def _extract() -> tuple[str, str, dict[str, str]]:
             import yt_dlp
 
+            # Быстрый единый путь (get_song(sts) + постоянный Deno solver + pot-provider)
+            try:
+                fast = self._resolve_ugc_sync(video_id, quality)
+                if fast is not None:
+                    return fast
+            except Exception as e:
+                log.debug("Fast stream resolve failed for %s: %s", video_id, e)
+
             if is_upload:
-                ugc = self._resolve_ugc_sync(video_id, quality)
-                if ugc is not None:
-                    return ugc
                 raise YtmUnavailableError("Не удалось получить поток для загруженного трека")
 
-            # m4a (AAC) играет нативно и на iOS Safari, и в Android/Desktop WebView
+            # Запасной путь через yt-dlp (если get_song не отдал streamingData)
             fmt = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
             if quality <= 128:
                 fmt = "bestaudio[ext=m4a][abr<=140]/bestaudio[abr<=140]/bestaudio[ext=m4a]/bestaudio/best"
             url = f"https://music.youtube.com/watch?v={video_id}"
 
-            # Сначала пробуем БЕЗ кук (android_music -> default): для публичного каталога YouTube
-            # это работает за ~1 сек без ошибки "The page needs to be reloaded".
             attempts: list[list[str] | None] = [["android_music"], None]
             last_err: Exception | None = None
             info: dict[str, Any] | None = None
@@ -1005,15 +1278,6 @@ class YouTubeMusic:
                 hdrs = {str(k): str(v) for k, v in raw_hdrs.items() if isinstance(k, str) and isinstance(v, str)}
                 return direct, ctype, hdrs
 
-            # Fallback для приватных загруженных треков (UGC): авторизованный WEB_REMIX get_song + n-challenge
-            try:
-                ugc = self._resolve_ugc_sync(video_id, quality)
-                if ugc is not None:
-                    return ugc
-            except Exception as e:
-                last_err = e
-                log.warning("UGC stream resolve failed for %s: %s", video_id, e)
-
             raise YtmUnavailableError(f"Не удалось получить аудиопоток: {last_err or 'нет доступных форматов'}")
 
         async with self._sem:
@@ -1030,68 +1294,83 @@ class YouTubeMusic:
     async def _fetch_cover(self, url: str | None) -> bytes | None:
         if not url:
             return None
+        if cached := self._cover_cache.get(url):
+            return cached
         parsed = urlparse(url)
         if parsed.scheme != "https":
             return None
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
-                async with http.get(url, proxy=self._proxy) as resp:
-                    if resp.status == 200:
-                        return await resp.read()
+            http = self._get_http()
+            async with http.get(url, proxy=self._proxy, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    if len(self._cover_cache) > 128:
+                        self._cover_cache.clear()
+                    self._cover_cache[url] = data
+                    return data
         except Exception as e:
             log.debug("Не удалось скачать обложку YTM %s: %s", url, e)
         return None
 
-    async def download_tagged(self, track: YtmTrack, max_bitrate: int | None = None) -> tuple[bytes, int]:
-        """Скачивает трек из YouTube Music, конвертирует в MP3 и прописывает ID3-теги + обложку."""
-        bitrate = min(max_bitrate or self.max_bitrate, 320)
+    async def _download_raw_audio(self, track: YtmTrack, quality: int) -> tuple[bytes, str, str]:
+        """Скачивает сырой аудиопоток и возвращает (bytes, ext, content_type)."""
+        http = self._get_http()
+        for attempt in range(2):
+            try:
+                url, ctype, hdrs = await self.get_stream_url(
+                    track.id, quality, fresh=attempt > 0, is_upload=track.is_upload,
+                )
+                async with http.get(url, headers=hdrs, proxy=self._proxy) as resp:
+                    if resp.status < 400:
+                        data = await resp.read()
+                        if data:
+                            ext = ".m4a" if "mp4" in ctype else (".webm" if "webm" in ctype else ".mp3")
+                            return data, ext, ctype
+            except YtmError:
+                if attempt == 1 and track.is_upload:
+                    raise
+            except Exception as e:
+                log.debug("Direct audio download %s attempt %s failed: %s", track.id, attempt, e)
 
-        def _download_raw() -> tuple[bytes, str]:
+        def _ytdlp_fallback() -> tuple[bytes, str]:
             import yt_dlp
 
             url = f"https://music.youtube.com/watch?v={track.id}"
-            last_err: Exception | None = None
-            if not track.is_upload:
-                attempts: list[list[str] | None] = [["android_music"], None]
-                with tempfile.TemporaryDirectory(prefix="ytm-dl-") as tmp:
-                    for clients in attempts:
-                        outtmpl = str(Path(tmp) / "audio.%(ext)s")
-                        opts = self._ytdlp_opts(
-                            cookie_file=None,
-                            fmt="bestaudio/best",
-                            outtmpl=outtmpl,
-                            player_client=clients,
-                        )
-                        try:
-                            with yt_dlp.YoutubeDL(opts) as ydl:
-                                ydl.download([url])
-                            files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
-                            if files:
-                                return files[0].read_bytes(), files[0].suffix.lower()
-                        except Exception as e:
-                            last_err = e
-                            log.debug("yt-dlp download %s failed: %s", clients, e)
-                            if "Video unavailable" in str(e) or "Private video" in str(e):
-                                break
-
-            # Fallback для загруженных UGC-треков: качаем напрямую по расшифрованному URL из get_song
-            ugc = self._resolve_ugc_sync(track.id, bitrate)
-            if ugc is not None:
-                direct, mime, hdrs = ugc
-                proxies = {"http": self._proxy, "https": self._proxy} if self._proxy else None
-                resp = requests.get(direct, headers=hdrs, proxies=proxies, timeout=120)
-                if resp.status_code < 400 and resp.content:
-                    ext = ".m4a" if "mp4" in mime else (".webm" if "webm" in mime else ".mp3")
-                    return resp.content, ext
-            raise YtmUnavailableError(f"Не удалось скачать трек из YouTube Music: {last_err or 'файл не сохранён'}")
+            with tempfile.TemporaryDirectory(prefix="ytm-dl-") as tmp:
+                outtmpl = str(Path(tmp) / "audio.%(ext)s")
+                for clients in (["android_music"], None):
+                    opts = self._ytdlp_opts(
+                        cookie_file=None, fmt="bestaudio/best", outtmpl=outtmpl, player_client=clients,
+                    )
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            ydl.download([url])
+                        files = [p for p in Path(tmp).iterdir() if p.name.startswith("audio.")]
+                        if files:
+                            return files[0].read_bytes(), files[0].suffix.lower()
+                    except Exception:
+                        pass
+            raise YtmUnavailableError("Не удалось скачать трек из YouTube Music")
 
         async with self._sem:
-            try:
-                raw_bytes, ext = await asyncio.to_thread(_download_raw)
-            except YtmError:
-                raise
-            except Exception as e:
-                raise YtmUnavailableError(f"Не удалось скачать трек из YouTube Music: {e}") from e
+            raw_bytes, ext = await asyncio.to_thread(_ytdlp_fallback)
+        return raw_bytes, ext, ("audio/mp4" if ext == ".m4a" else "audio/webm")
+
+    async def download_fast_for_chat(
+        self, track: YtmTrack, max_bitrate: int | None = None,
+    ) -> tuple[bytes, str, bytes | None]:
+        """Быстрая подготовка трека для Telegram-чата: ремукс M4A без перекодирования (~1с) или MP3 fallback."""
+        bitrate = min(max_bitrate or self.max_bitrate, 320)
+        (raw_bytes, ext, ctype), cover = await asyncio.gather(
+            self._download_raw_audio(track, bitrate),
+            self._fetch_cover(track.cover_url),
+        )
+        artist = track.artists_text if track.artists else None
+        if ext == ".m4a" or "mp4" in ctype:
+            m4a = await remux_and_tag_m4a(
+                raw_bytes, title=track.title, artist=artist, album=track.album, cover=cover,
+            )
+            return m4a, ".m4a", cover
 
         if ext != ".mp3":
             if not ffmpeg_available():
@@ -1099,8 +1378,23 @@ class YouTubeMusic:
             mp3_bytes = await convert_to_mp3(raw_bytes, ext.lstrip(".") or None, bitrate=bitrate)
         else:
             mp3_bytes = raw_bytes
+        tagged = tag_mp3(mp3_bytes, title=track.title, artist=artist, album=track.album, cover=cover)
+        return tagged, ".mp3", cover
 
-        cover = await self._fetch_cover(track.cover_url)
+    async def download_tagged(self, track: YtmTrack, max_bitrate: int | None = None) -> tuple[bytes, int]:
+        """Скачивает трек из YouTube Music, конвертирует в MP3 и прописывает ID3-теги + обложку."""
+        bitrate = min(max_bitrate or self.max_bitrate, 320)
+        (raw_bytes, ext, _), cover = await asyncio.gather(
+            self._download_raw_audio(track, bitrate),
+            self._fetch_cover(track.cover_url),
+        )
+        if ext != ".mp3":
+            if not ffmpeg_available():
+                raise YtmUnavailableError("Для конвертации аудио из YouTube Music нужен ffmpeg")
+            mp3_bytes = await convert_to_mp3(raw_bytes, ext.lstrip(".") or None, bitrate=bitrate)
+        else:
+            mp3_bytes = raw_bytes
+
         tagged = tag_mp3(
             mp3_bytes,
             title=track.title,

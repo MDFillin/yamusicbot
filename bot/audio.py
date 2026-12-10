@@ -14,6 +14,7 @@ from pathlib import Path
 import mutagen
 from mutagen.flac import Picture
 from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, ID3NoHeaderError
+from mutagen.mp4 import MP4, MP4Cover
 
 # Эти форматы бот понимает как аудио, если их прислали документом.
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".alac", ".aiff", ".ape"}
@@ -317,6 +318,50 @@ def write_mp3_tags(data: bytes, meta: TrackMeta) -> bytes:
     buf.seek(0)
     tags.save(buf, v2_version=3)
     return buf.getvalue()
+
+
+async def remux_and_tag_m4a(
+    data: bytes,
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    cover: bytes | None = None,
+) -> bytes:
+    """Перепаковывает DASH M4A в стандартный faststart M4A без перекодирования (~0.15с) и ставит теги."""
+    raw = data
+    if ffmpeg_available():
+        try:
+            raw = await _ffmpeg(
+                data,
+                ["-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart"],
+                "out.m4a",
+                demuxer="mov",
+            )
+        except ConversionError:
+            raw = data
+
+    def _tag() -> bytes:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "track.m4a"
+            p.write_bytes(raw)
+            mp4 = MP4(str(p))
+            if title:
+                mp4["\xa9nam"] = [title]
+            if artist:
+                mp4["\xa9ART"] = [artist]
+            if album:
+                mp4["\xa9alb"] = [album]
+            if cover:
+                fmt = MP4Cover.FORMAT_PNG if image_type(cover) == "png" else MP4Cover.FORMAT_JPEG
+                mp4["covr"] = [MP4Cover(cover, imageformat=fmt)]
+            mp4.save()
+            return p.read_bytes()
+
+    try:
+        return await asyncio.to_thread(_tag)
+    except Exception:
+        return raw
 
 
 # ffmpeg разбирает файлы от кого угодно, поэтому формат ему называем сами (по содержимому, а не по имени):

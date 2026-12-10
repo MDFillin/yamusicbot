@@ -17,13 +17,14 @@ from bot.config import Config
 from bot.errors import spawn
 from bot.handlers.common import PUBLIC, home, plus_label
 from bot.keyboards import app_button
-from bot.middlewares import login_button
+from bot.middlewares import ModeFilter, login_button
 from bot.settings import QUALITY_LABELS, available_qualities, get_quality, set_quality
 from bot.storage import Storage
 from bot.ym import YandexMusic
 
 log = logging.getLogger(__name__)
 router = Router(name="account")
+_YM = ModeFilter("ym")
 
 # Фоновые ожидания подтверждения входа (ссылки держим, чтобы задачи не собрал сборщик мусора).
 _waiters: set[asyncio.Task] = set()
@@ -126,20 +127,20 @@ def settings_view(ym: YandexMusic, store: Storage, config: Config, user_id: int)
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.message(Command("settings"))
+@router.message(Command("settings"), _YM)
 async def cmd_settings(message: Message, ym: YandexMusic, store: Storage, config: Config) -> None:
     text, markup = settings_view(ym, store, config, message.from_user.id)
     await message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(MenuCb.filter(F.action == "account"))
+@router.callback_query(MenuCb.filter(F.action == "account"), _YM)
 async def on_account(call: CallbackQuery, ym: YandexMusic, store: Storage, config: Config) -> None:
     await call.answer()
     text, markup = settings_view(ym, store, config, call.from_user.id)
     await call.message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(SettingsCb.filter())
+@router.callback_query(SettingsCb.filter(), _YM)
 async def on_setting(call: CallbackQuery, callback_data: SettingsCb, ym: YandexMusic, store: Storage,
                      config: Config) -> None:
     try:
